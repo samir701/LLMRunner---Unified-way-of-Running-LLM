@@ -41,6 +41,8 @@ if [ ! -d "$APP_DIR/.venv" ]; then
 fi
 "$APP_DIR/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1 || true
 "$APP_DIR/.venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+"$APP_DIR/.venv/bin/pip" install "gguf>=0.14.0" >/dev/null 2>&1 || true
+"$APP_DIR/.venv/bin/pip" install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/vulkan >/dev/null 2>&1 || true
 "$APP_DIR/.venv/bin/pip" install -e "$APP_DIR" --no-deps
 echo "Local LLM Runner installed! Run 'llmrun-gui' for Desktop UI or 'llmrun --help' for CLI."
 """

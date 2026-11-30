@@ -264,7 +264,7 @@ def check_tailscale_status() -> dict[str, Any]:
 
 
 def list_local_models() -> list[str]:
-    """Return paths to downloaded model folders under `models/`."""
+    """Return paths to downloaded Hugging Face folders and `.gguf` files under `models/`."""
     models_dir = Path("models")
     if not models_dir.exists():
         return []
@@ -272,7 +272,48 @@ def list_local_models() -> list[str]:
     for child in sorted(models_dir.iterdir()):
         if child.is_dir() and (child / "config.json").exists():
             found.append(f"models/{child.name}")
+        elif child.is_file() and child.suffix.lower() == ".gguf":
+            found.append(f"models/{child.name}")
     return found
+
+
+def check_gpu_status() -> dict[str, Any]:
+    """Inspect local NVIDIA CUDA and AMD/generic Vulkan GPU availability."""
+    cuda_devices: list[str] = []
+    vulkan_devices: list[dict[str, Any]] = []
+    vulkan_installed = False
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            cuda_devices = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    except Exception:
+        pass
+
+    try:
+        from src.model.vulkan_backend import list_vulkan_devices
+
+        vulkan_installed = True
+        for d in list_vulkan_devices():
+            vulkan_devices.append(
+                {
+                    "selector": f"vulkan:{d.index}",
+                    "name": d.description,
+                    "discrete": d.is_discrete,
+                    "free_mem": f"{d.free_bytes / (1024**3):.2f} GiB",
+                }
+            )
+    except Exception:
+        pass
+
+    return {
+        "cuda_available": len(cuda_devices) > 0,
+        "cuda_devices": cuda_devices,
+        "vulkan_installed": vulkan_installed,
+        "vulkan_available": len(vulkan_devices) > 0,
+        "vulkan_devices": vulkan_devices,
+    }
 
 
 def is_setup_complete() -> bool:
@@ -286,12 +327,13 @@ def mark_setup_complete() -> None:
 
 
 def check_environment() -> dict[str, Any]:
-    """Collect full first-run setup status across Python, deps, Tailscale, and models."""
+    """Collect full first-run setup status across Python, deps, GPUs, Tailscale, and models."""
     return {
         "setup_complete": is_setup_complete(),
         "os": os.name,
         "python": check_python_status(),
         "dependencies": check_dependencies_status(),
+        "gpu": check_gpu_status(),
         "tailscale": check_tailscale_status(),
         "models": list_local_models(),
         "suggested_token": secrets.token_urlsafe(12),
@@ -367,6 +409,43 @@ def install_requirements(on_output: Callable[[str], None]) -> None:
     if Path("pyproject.toml").exists():
         on_output("Registering llmrun & llmrun-gui entry points...")
         _run_cmd_stream([str(venv_py), "-m", "pip", "install", "-e", ".", "--no-deps"], on_output=on_output)
+
+
+def install_vulkan_support(on_output: Callable[[str], None]) -> None:
+    """Install `gguf` and Vulkan-enabled `llama-cpp-python` into `.venv` (for AMD/generic GPUs)."""
+    venv_py = Path(".venv") / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    py_exe = str(venv_py) if venv_py.exists() else (check_python_status()["system_python"] or "")
+    if not py_exe:
+        if not getattr(sys, "frozen", False):
+            py_exe = sys.executable
+        else:
+            raise RuntimeError("No Python/`.venv` found. Complete Step 1 & Step 2 first.")
+
+    on_output("Installing gguf into Python environment...")
+    rc_gguf = _run_cmd_stream([py_exe, "-m", "pip", "install", "gguf>=0.14.0"], on_output=on_output)
+    if rc_gguf != 0:
+        raise RuntimeError(f"Failed installing gguf (exit code {rc_gguf})")
+
+    on_output("Installing Vulkan-enabled llama-cpp-python...")
+    rc = _run_cmd_stream(
+        [
+            py_exe,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "llama-cpp-python",
+            "--extra-index-url",
+            "https://abetlen.github.io/llama-cpp-python/whl/vulkan",
+        ],
+        on_output=on_output,
+        timeout=1800,
+    )
+    if rc != 0:
+        raise RuntimeError(
+            f"Vulkan llama-cpp-python install exited with code {rc}. "
+            "On Linux without prebuilt wheel, run: CMAKE_ARGS='-DGGML_VULKAN=on' pip install llama-cpp-python --no-binary llama-cpp-python"
+        )
 
 
 def install_tailscale(on_output: Callable[[str], None]) -> None:

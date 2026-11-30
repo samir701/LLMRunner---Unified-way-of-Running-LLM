@@ -33,7 +33,9 @@ from src.model.engine import ShardEngine
 from src.model.loader import (
     get_device_name,
     get_free_memory_bytes,
+    get_num_layers,
     load_model_shard,
+    read_model_config,
     resolve_device,
 )
 from src.model.shard import LayerRange
@@ -183,8 +185,14 @@ def _run_session(
             f"{'host-relay' if relay_via_host else 'direct'}). Loading shard..."
         )
 
-        # 2. Load only assigned shard.
+        # 2. Validate layer bounds against local model and load only assigned shard.
         try:
+            local_total_layers = get_num_layers(read_model_config(config.model))
+            if layer_end >= local_total_layers:
+                raise ValueError(
+                    f"Host assigned layers {layer_range}, but local model '{config.model}' "
+                    f"only has {local_total_layers} layers (0-{local_total_layers - 1})."
+                )
             shard = load_model_shard(
                 model_dir=config.model,
                 layer_range=layer_range,
@@ -251,7 +259,7 @@ def _run_session(
         if upstream_thread is not None:
             upstream_thread.join(timeout=2.0)
         if worker is not None:
-            worker.clear_caches()
+            worker.close()
         if next_conn is not None:
             next_conn.close()
         host_conn.close()
@@ -265,6 +273,10 @@ def run_peer_server(
     """Run peer in either outbound-to-host mode (for NAT/Kaggle/WAN) or LAN listen mode."""
     console = Console()
     device = resolve_device(config.device)
+    dev_name = get_device_name(device)
+    free_gib = get_free_memory_bytes(device) / (1024**3)
+    dev_summary = f"{device} · {dev_name} ({free_gib:.2f} GiB free)"
+    shown_tls_hint = False
 
     def stopped() -> bool:
         return external_stop is not None and external_stop.is_set()
@@ -277,7 +289,8 @@ def run_peer_server(
         )
         console.print(
             f"[bold cyan]Peer '{config.name}'[/bold cyan] connecting to host "
-            f"[green]{config.host_address}:{config.host_port}[/green] (device: {device})"
+            f"[green]{config.host_address}:{config.host_port}[/green] "
+            f"via [bold]{config.host_transport}[/bold] ([cyan]{dev_summary}[/cyan])"
         )
         try:
             while not stopped():
@@ -290,6 +303,7 @@ def run_peer_server(
                         transport=config.host_transport,
                         socks5_proxy=config.socks5_proxy,
                     )
+                    shown_tls_hint = False
                     host_conn.send_message(
                         register_msg(
                             peer_name=config.name,
@@ -314,6 +328,13 @@ def run_peer_server(
                     if not stopped():
                         _emit(on_status, "WAITING", f"Waiting for host ({exc}). Retrying in 3s...")
                         console.print(f"[yellow]Waiting for host ({exc}). Retrying in 3s...[/yellow]")
+                        if not shown_tls_hint and "TLS handshake failed" in str(exc):
+                            shown_tls_hint = True
+                            console.print(
+                                "[dim]Hint: Ensure the host started `llmrun host` AND enabled "
+                                "`tailscale funnel <listen_port>` (for wss:443), or connect directly "
+                                "via Tailscale TCP with `--transport tcp --port 5000`.[/dim]"
+                            )
                 if external_stop is not None:
                     if external_stop.wait(3.0):
                         break
@@ -326,10 +347,10 @@ def run_peer_server(
 
     # Classic LAN listen mode.
     listener = listen("0.0.0.0", config.listen_port)
-    _emit(on_status, "LISTENING", f"Listening on 0.0.0.0:{config.listen_port} (device: {device})")
+    _emit(on_status, "LISTENING", f"Listening on 0.0.0.0:{config.listen_port} ({dev_summary})")
     console.print(
         f"[bold cyan]Peer '{config.name}'[/bold cyan] listening on port "
-        f"[green]{config.listen_port}[/green] (device: {device})"
+        f"[green]{config.listen_port}[/green] ([cyan]{dev_summary}[/cyan])"
     )
 
     try:

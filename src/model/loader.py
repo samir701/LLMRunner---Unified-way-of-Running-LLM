@@ -6,19 +6,52 @@ it for a LoadedShard or tokenizer.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import inspect
 import json
 import os
-from dataclasses import dataclass
 from pathlib import Path
+import platform
+from types import SimpleNamespace
 from typing import Any
 
-import torch
-import torch.nn as nn
-from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig as HFGenerationConfig
+try:
+    import torch
+    import torch.nn as nn
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+
+try:
+    from safetensors import safe_open
+except ImportError:
+    safe_open = None  # type: ignore[assignment]
+
+try:
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig as HFGenerationConfig
+except ImportError:
+    AutoConfig = None  # type: ignore[assignment]
+    AutoModelForCausalLM = None  # type: ignore[assignment]
+    AutoTokenizer = None  # type: ignore[assignment]
+    HFGenerationConfig = None  # type: ignore[assignment]
 
 from src.model.shard import LayerRange
+
+
+@dataclass(frozen=True)
+class ComputeDevice:
+    """Device handle for llama.cpp backends (`vulkan`, `hybrid`, `llama-cpu`)."""
+
+    type: str
+    index: int | None = None
+
+    def to_torch_device(self) -> Any:
+        if torch is None:
+            return "cpu"
+        return torch.device("cpu")
+
+    def __str__(self) -> str:
+        return f"{self.type}:{self.index}" if self.index is not None else self.type
 
 
 @dataclass
@@ -30,82 +63,146 @@ class LoadedShard:
     layer_range: LayerRange
     is_first: bool
     is_last: bool
-    device: torch.device
-    dtype: torch.dtype
-    embed_tokens: nn.Module | None
-    rotary_emb: nn.Module | None
-    layers: nn.ModuleDict
-    norm: nn.Module | None
-    lm_head: nn.Module | None
+    device: Any
+    dtype: Any
+    embed_tokens: Any
+    rotary_emb: Any
+    layers: Any
+    norm: Any
+    lm_head: Any
 
 
-def resolve_device(preference: str = "auto") -> torch.device:
-    """Select CUDA GPU if available and requested, otherwise CPU."""
-    if preference == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if preference.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError(f"Requested device '{preference}', but CUDA is not available.")
-    return torch.device(preference)
+def _cpu_label() -> str:
+    from src.model.vulkan_backend import is_android_environment
+
+    arch = platform.machine() or "cpu"
+    if is_android_environment():
+        return f"Android {arch} CPU (llama.cpp)"
+    return f"{arch} CPU (llama.cpp)"
 
 
-def get_device_name(device: torch.device) -> str:
-    """Return a human-readable device name (e.g. 'Tesla T4' for CUDA, 'cpu' for CPU)."""
+def resolve_device(preference: str = "auto") -> Any:
+    """Select CUDA GPU, Vulkan/hybrid (desktop AMD or phone GPU+CPU+RAM), llama-cpu, or PyTorch CPU."""
+    from src.model.vulkan_backend import (
+        get_vulkan_device,
+        is_android_environment,
+        is_llama_cpp_available,
+        is_vulkan_available,
+    )
+
+    pref = (preference or "auto").strip()
+    cuda_ok = torch is not None and torch.cuda.is_available()
+
+    if pref == "auto":
+        if cuda_ok:
+            return torch.device("cuda")
+        if is_android_environment():
+            if is_vulkan_available():
+                return ComputeDevice(type="hybrid", index=0)
+            if is_llama_cpp_available():
+                return ComputeDevice(type="llama-cpu")
+        if is_vulkan_available():
+            return ComputeDevice(type="vulkan", index=0)
+        if torch is not None:
+            return torch.device("cpu")
+        if is_llama_cpp_available():
+            return ComputeDevice(type="llama-cpu")
+        raise RuntimeError("No supported backend available (install PyTorch or llama-cpp-python).")
+
+    if pref in ("hybrid", "phone") or pref.startswith("hybrid:"):
+        idx = int(pref.split(":", 1)[1]) if ":" in pref else 0
+        if is_vulkan_available():
+            return ComputeDevice(type="hybrid", index=idx)
+        if is_llama_cpp_available():
+            return ComputeDevice(type="llama-cpu")
+        if torch is not None:
+            return torch.device("cpu")
+        raise RuntimeError("Hybrid/phone mode requires llama-cpp-python or PyTorch.")
+
+    if pref == "llama-cpu":
+        if not is_llama_cpp_available():
+            raise RuntimeError("Requested 'llama-cpu', but llama-cpp-python is not installed.")
+        return ComputeDevice(type="llama-cpu")
+
+    if pref == "vulkan" or pref.startswith("vulkan:"):
+        idx = int(pref.split(":", 1)[1]) if ":" in pref else None
+        vk_info = get_vulkan_device(idx)
+        return ComputeDevice(type="vulkan", index=vk_info.index)
+
+    if pref.startswith("cuda") and not cuda_ok:
+        raise RuntimeError(f"Requested device '{pref}', but CUDA is not available.")
+
+    if pref == "cpu" and torch is None:
+        if is_llama_cpp_available():
+            return ComputeDevice(type="llama-cpu")
+        raise RuntimeError("Requested 'cpu', but neither PyTorch nor llama-cpp-python is installed.")
+
+    assert torch is not None
+    return torch.device(pref)
+
+
+def get_device_name(device: Any) -> str:
+    """Return a human-readable device name (e.g. 'Tesla T4', 'Radeon RX 5500M', 'Adreno + CPU')."""
     if device.type == "cuda":
         idx = device.index if device.index is not None else torch.cuda.current_device()
         return str(torch.cuda.get_device_name(idx))
+    if device.type == "vulkan":
+        from src.model.vulkan_backend import get_vulkan_device_name
+
+        return get_vulkan_device_name(device.index)
+    if device.type == "hybrid":
+        from src.model.vulkan_backend import get_vulkan_device_name, is_vulkan_available
+
+        if is_vulkan_available():
+            return f"{get_vulkan_device_name(device.index)} + CPU"
+        return _cpu_label()
+    if device.type == "llama-cpu":
+        return _cpu_label()
     return "cpu"
 
 
-def get_free_memory_bytes(device: torch.device) -> int:
-    """Return available VRAM (for CUDA) or system RAM (for CPU) in bytes."""
+def get_free_memory_bytes(device: Any) -> int:
+    """Return available VRAM (for CUDA/Vulkan) or safe system RAM (for hybrid/CPU) in bytes."""
+    from src.model.vulkan_backend import (
+        get_system_ram_bytes,
+        get_vulkan_free_memory_bytes,
+        safe_mobile_memory_budget,
+    )
+
     if device.type == "cuda":
         idx = device.index if device.index is not None else torch.cuda.current_device()
         free_bytes, _ = torch.cuda.mem_get_info(idx)
         return int(free_bytes)
+    if device.type == "vulkan":
+        return get_vulkan_free_memory_bytes(device.index)
+    if device.type in ("hybrid", "llama-cpu"):
+        avail_sys, _ = get_system_ram_bytes()
+        return safe_mobile_memory_budget(avail_sys)
 
-    # Cross-platform system RAM check without requiring extra dependencies.
-    if os.name == "nt":
-        import ctypes
-
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        stat = MEMORYSTATUSEX()
-        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-            return int(stat.ullAvailPhys)
-
-    meminfo = Path("/proc/meminfo")
-    if meminfo.exists():
-        for line in meminfo.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:"):
-                kb = int(line.split()[1])
-                return kb * 1024
-
-    # Conservative fallback (4 GiB) if OS memory query is unavailable.
-    return 4 * 1024 * 1024 * 1024
+    avail_sys, _ = get_system_ram_bytes()
+    return safe_mobile_memory_budget(avail_sys)
 
 
 def read_model_config(model_dir: str | Path) -> Any:
-    """Read `config.json` from the local model directory without loading weights."""
+    """Read model config metadata from HF `config.json` or a `.gguf` file without loading weights."""
     path = Path(model_dir)
     if not path.exists():
         raise FileNotFoundError(f"Model directory not found: {path}")
-    return AutoConfig.from_pretrained(str(path), local_files_only=True)
+    from src.model.vulkan_backend import read_gguf_metadata, resolve_gguf_file
+
+    gguf_file = resolve_gguf_file(path)
+    if gguf_file is not None:
+        return read_gguf_metadata(gguf_file)
+    if AutoConfig is not None:
+        return AutoConfig.from_pretrained(str(path), local_files_only=True)
+    cfg_path = path / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Model config.json not found in: {path}")
+    return SimpleNamespace(**json.loads(cfg_path.read_text(encoding="utf-8")))
 
 
 def get_num_layers(model_config: Any) -> int:
-    """Extract total transformer layer count from a Hugging Face config."""
+    """Extract total transformer layer count from a Hugging Face or GGUF config."""
     for attr in ("num_hidden_layers", "n_layer", "num_layers"):
         val = getattr(model_config, attr, None)
         if isinstance(val, int) and val > 0:
@@ -115,7 +212,16 @@ def get_num_layers(model_config: Any) -> int:
 
 def load_tokenizer(model_dir: str | Path) -> Any:
     """Load the model's tokenizer (used by the host only)."""
-    return AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    path = Path(model_dir)
+    from src.model.vulkan_backend import GGUFTokenizerWrapper, resolve_gguf_file
+
+    gguf_file = resolve_gguf_file(path)
+    if gguf_file is not None:
+        tok_dir = gguf_file.parent
+        if (tok_dir / "tokenizer.json").exists() or (tok_dir / "tokenizer_config.json").exists():
+            return AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+        return GGUFTokenizerWrapper(gguf_file)
+    return AutoTokenizer.from_pretrained(str(path), local_files_only=True)
 
 
 def load_generation_eos_ids(model_dir: str | Path) -> set[int]:
@@ -192,10 +298,22 @@ def load_model_shard(
     is_first: bool,
     is_last: bool,
     device_pref: str = "auto",
-) -> LoadedShard:
+) -> Any:
     """Load only the assigned layer shard into GPU/RAM and discard the rest."""
     path = Path(model_dir)
     device = resolve_device(device_pref)
+    if device.type in ("vulkan", "hybrid", "llama-cpu"):
+        from src.model.vulkan_backend import load_vulkan_shard
+
+        return load_vulkan_shard(
+            model_dir=path,
+            layer_range=layer_range,
+            is_first=is_first,
+            is_last=is_last,
+            device=device,
+        )
+
+    assert torch is not None and isinstance(device, torch.device)
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True

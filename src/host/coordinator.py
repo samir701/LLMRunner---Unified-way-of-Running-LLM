@@ -67,6 +67,7 @@ class PeerStatus:
     port: int
     reachable: bool
     device_type: str = "-"
+    device_name: str = ""
     free_memory_bytes: int = 0
     error: str = ""
 
@@ -145,6 +146,7 @@ class Coordinator:
                             port=target.port,
                             reachable=True,
                             device_type=str(reply.header.get("device_type", "unknown")),
+                            device_name=str(reply.header.get("device_name", "")),
                             free_memory_bytes=int(reply.header.get("free_memory_bytes", 0)),
                         )
                     )
@@ -161,6 +163,25 @@ class Coordinator:
                     )
                 )
         return results
+
+    def _build_connected_peer(
+        self,
+        target: PeerTarget,
+        conn: TCPConnection,
+        info_reply: Any,
+    ) -> ConnectedPeer:
+        if not info_reply.header.get("ready", True):
+            raise TransportError(f"Peer '{target.name}' reported ready=False.")
+        raw_fixed = info_reply.header.get("fixed_layers")
+        fixed = (int(raw_fixed[0]), int(raw_fixed[1])) if raw_fixed else None
+        return ConnectedPeer(
+            target=target,
+            conn=conn,
+            device_type=str(info_reply.header.get("device_type", "cpu")),
+            device_name=str(info_reply.header.get("device_name", "")),
+            free_memory_bytes=int(info_reply.header.get("free_memory_bytes", 0)),
+            fixed_layers=fixed,
+        )
 
     def _connect_outbound_peer(self, target: PeerTarget) -> ConnectedPeer:
         assert target.address is not None and target.port is not None
@@ -181,18 +202,7 @@ class Coordinator:
                 raise TransportError(
                     f"Peer '{target.name}' sent {reply.msg_type.value} instead of INFO."
                 )
-            if not reply.header.get("ready", True):
-                raise TransportError(f"Peer '{target.name}' reported ready=False.")
-            raw_fixed = reply.header.get("fixed_layers")
-            fixed = (int(raw_fixed[0]), int(raw_fixed[1])) if raw_fixed else None
-            return ConnectedPeer(
-                target=target,
-                conn=conn,
-                device_type=str(reply.header.get("device_type", "cpu")),
-                device_name=str(reply.header.get("device_name", "")),
-                free_memory_bytes=int(reply.header.get("free_memory_bytes", 0)),
-                fixed_layers=fixed,
-            )
+            return self._build_connected_peer(target, conn, reply)
         except Exception:
             conn.close()
             raise
@@ -200,33 +210,40 @@ class Coordinator:
     def _accept_inbound_peers(
         self,
         inbound_targets: list[PeerTarget],
+        extra_slots: int = 0,
         on_status: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> dict[str, ConnectedPeer]:
-        """Listen on `config.listen_port` until all configured inbound peers register."""
+    ) -> tuple[dict[str, ConnectedPeer], list[ConnectedPeer]]:
+        """Listen on `config.listen_port` until all named and `extra_slots` inbound peers register."""
         expected = {t.name: t for t in inbound_targets}
         registered: dict[str, ConnectedPeer] = {}
+        extra_peers: list[ConnectedPeer] = []
+        total_needed = len(expected) + max(0, extra_slots)
         listener: Listener = listen("0.0.0.0", self.config.listen_port)
         deadline = time.monotonic() + self.config.peer_wait_timeout
 
         if on_status:
-            on_status(
-                f"Listening on :{self.config.listen_port} for inbound peer(s): {', '.join(expected.keys())}"
-            )
+            wait_parts = list(expected.keys())
+            if extra_slots > 0:
+                wait_parts.append(f"+{extra_slots} dynamic peer(s)")
+            on_status(f"Listening on :{self.config.listen_port} for inbound peer(s): {', '.join(wait_parts)}")
         logger.info(
-            "Listening on 0.0.0.0:%d for %d inbound peer(s): %s",
+            "Listening on 0.0.0.0:%d for %d named + %d dynamic inbound peer(s)",
             self.config.listen_port,
             len(expected),
-            list(expected.keys()),
+            extra_slots,
         )
 
         try:
-            while len(registered) < len(expected):
+            while len(registered) + len(extra_peers) < total_needed:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("Startup cancelled by user.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     missing = [n for n in expected if n not in registered]
+                    extra_rem = extra_slots - len(extra_peers)
+                    if extra_rem > 0:
+                        missing.append(f"{extra_rem} dynamic peer(s)")
                     raise RuntimeError(
                         f"Timed out waiting for inbound peer(s): {', '.join(missing)}"
                     )
@@ -251,20 +268,29 @@ class Coordinator:
                         logger.warning("Rejected inbound connection from %s:%d (bad auth_token)", addr[0], addr[1])
                         continue
 
-                    peer_name = str(reg.header.get("peer_name", ""))
-                    if peer_name not in expected:
-                        conn.send_message(
-                            error_msg(self.host_name, f"Unknown peer '{peer_name}' not in host.yaml")
-                        )
-                        conn.close()
-                        continue
+                    peer_name = str(reg.header.get("peer_name", "")).strip() or f"peer-{addr[0]}"
+                    is_named = peer_name in expected
+                    extra_names = {p.target.name for p in extra_peers}
 
-                    if peer_name in registered:
+                    if is_named and peer_name in registered:
                         conn.send_message(
                             error_msg(self.host_name, f"Peer '{peer_name}' already connected")
                         )
                         conn.close()
                         continue
+                    if not is_named:
+                        if len(extra_peers) >= extra_slots:
+                            conn.send_message(
+                                error_msg(self.host_name, f"Unknown peer '{peer_name}' not in host.yaml")
+                            )
+                            conn.close()
+                            continue
+                        if peer_name in extra_names:
+                            conn.send_message(
+                                error_msg(self.host_name, f"Peer '{peer_name}' already connected")
+                            )
+                            conn.close()
+                            continue
 
                     conn.peer_label = peer_name
                     conn.send_message(
@@ -279,27 +305,27 @@ class Coordinator:
                         raise TransportError(
                             f"Inbound peer '{peer_name}' sent {reply.msg_type.value} instead of INFO."
                         )
-                    raw_fixed = reply.header.get("fixed_layers")
-                    fixed = (int(raw_fixed[0]), int(raw_fixed[1])) if raw_fixed else None
-                    registered[peer_name] = ConnectedPeer(
-                        target=expected[peer_name],
-                        conn=conn,
-                        device_type=str(reply.header.get("device_type", "cpu")),
-                        device_name=str(reply.header.get("device_name", "")),
-                        free_memory_bytes=int(reply.header.get("free_memory_bytes", 0)),
-                        fixed_layers=fixed,
-                    )
+                    target = expected[peer_name] if is_named else PeerTarget(name=peer_name, mode="inbound")
+                    connected = self._build_connected_peer(target, conn, reply)
+                    if is_named:
+                        registered[peer_name] = connected
+                    else:
+                        extra_peers.append(connected)
                     logger.info(
                         "Inbound peer '%s' registered from %s:%d (%s)",
                         peer_name,
                         addr[0],
                         addr[1],
-                        registered[peer_name].device_type,
+                        connected.device_name or connected.device_type,
                     )
                     if on_status:
-                        still_waiting = [n for n in expected if n not in registered]
-                        if still_waiting:
-                            on_status(f"Registered '{peer_name}'. Waiting for: {', '.join(still_waiting)}")
+                        still_named = [n for n in expected if n not in registered]
+                        extra_left = extra_slots - len(extra_peers)
+                        if still_named or extra_left > 0:
+                            rem_desc = ", ".join(
+                                [*still_named, *([f"+{extra_left} dynamic"] if extra_left > 0 else [])]
+                            )
+                            on_status(f"Registered '{peer_name}'. Waiting for: {rem_desc}")
                         else:
                             on_status(f"Registered '{peer_name}'. All inbound peers connected.")
                 except (TransportError, ValueError) as exc:
@@ -310,13 +336,13 @@ class Coordinator:
                     conn.close()
                     raise
         except Exception:
-            for p in registered.values():
+            for p in (*registered.values(), *extra_peers):
                 p.conn.close()
             raise
         finally:
             listener.close()
 
-        return registered
+        return registered, extra_peers
 
     def startup(
         self,
@@ -329,7 +355,7 @@ class Coordinator:
         model_cfg = read_model_config(self.config.model)
         self.total_layers = get_num_layers(model_cfg)
 
-        host_device = resolve_device("auto")
+        host_device = resolve_device(self.config.device)
         host_free_mem = get_free_memory_bytes(host_device)
         self.host_device_type = host_device.type
         self.host_device_name = get_device_name(host_device)
@@ -345,14 +371,17 @@ class Coordinator:
 
         inbound_targets = [t for t in self.config.peers if t.mode == "inbound"]
         outbound_targets = [t for t in self.config.peers if t.mode == "outbound"]
+        extra_slots = max(0, self.config.accept_extra_peers)
 
         inbound_map: dict[str, ConnectedPeer] = {}
+        extra_inbound: list[ConnectedPeer] = []
         outbound_map: dict[str, ConnectedPeer] = {}
 
         try:
-            if inbound_targets:
-                inbound_map = self._accept_inbound_peers(
+            if inbound_targets or extra_slots > 0:
+                inbound_map, extra_inbound = self._accept_inbound_peers(
                     inbound_targets,
+                    extra_slots=extra_slots,
                     on_status=on_status,
                     cancel_event=cancel_event,
                 )
@@ -370,27 +399,31 @@ class Coordinator:
                         f"or failed handshake: {exc}"
                     ) from exc
         except Exception:
-            for p in (*inbound_map.values(), *outbound_map.values()):
+            for p in (*inbound_map.values(), *extra_inbound, *outbound_map.values()):
                 p.conn.close()
             raise
 
-        # Preserve the pipeline order declared in host.yaml.
+        # Preserve the pipeline order declared in host.yaml, followed by any dynamic inbound peers.
         self.peers = [
-            inbound_map[t.name] if t.mode == "inbound" else outbound_map[t.name]
-            for t in self.config.peers
+            *(
+                inbound_map[t.name] if t.mode == "inbound" else outbound_map[t.name]
+                for t in self.config.peers
+            ),
+            *extra_inbound,
         ]
 
+        has_any_inbound = len(inbound_targets) > 0 or len(extra_inbound) > 0
         if self.config.routing == "host_relay":
             self.use_relay = True
         elif self.config.routing == "direct":
-            if inbound_targets:
+            if has_any_inbound:
                 raise ValueError(
                     "routing='direct' cannot be used with mode='inbound' peers behind NAT; "
                     "use routing='auto' or routing='host_relay'."
                 )
             self.use_relay = False
         else:
-            self.use_relay = len(inbound_targets) > 0
+            self.use_relay = has_any_inbound
 
         # Compute contiguous shard assignments across [host, peer_1, ..., peer_n].
         nodes = [
@@ -442,7 +475,7 @@ class Coordinator:
             layer_range=self.host_range,
             is_first=True,
             is_last=False,
-            device_pref="auto",
+            device_pref=self.config.device,
         )
 
         # Wait for READY from every peer.
@@ -568,3 +601,9 @@ class Coordinator:
             finally:
                 peer.conn.close()
         self.peers.clear()
+        if hasattr(self.host_shard, "close"):
+            try:
+                self.host_shard.close()
+            except Exception:
+                pass
+            self.host_shard = None

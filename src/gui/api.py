@@ -18,6 +18,7 @@ from src.common.config import (
     HostConfig,
     PeerConfig,
     PeerTarget,
+    _validate_device_preference,
     load_host_config,
     load_peer_config,
 )
@@ -26,6 +27,7 @@ from src.gui.setup_wizard import (
     install_python,
     install_requirements,
     install_tailscale,
+    install_vulkan_support,
     mark_setup_complete,
     tailscale_disable_funnel,
     tailscale_enable_funnel,
@@ -44,10 +46,12 @@ def _fmt_mem(num_bytes: int) -> str:
 def _host_config_to_dict(cfg: HostConfig) -> dict[str, Any]:
     return {
         "model": cfg.model,
+        "device": cfg.device,
         "listen_port": cfg.listen_port,
         "auth_token": cfg.auth_token or "",
         "routing": cfg.routing,
         "peer_wait_timeout": int(cfg.peer_wait_timeout),
+        "accept_extra_peers": int(cfg.accept_extra_peers),
         "peers": [
             {
                 "name": p.name,
@@ -89,8 +93,9 @@ def _peer_config_to_dict(cfg: PeerConfig) -> dict[str, Any]:
 def build_host_config_from_dict(data: dict[str, Any]) -> HostConfig:
     """Validate and build a HostConfig from UI form data."""
     raw_peers = data.get("peers") or []
-    if not raw_peers:
-        raise ValueError("Add at least one peer before starting or probing.")
+    accept_extra_peers = max(0, int(data.get("accept_extra_peers") or 0))
+    if not raw_peers and accept_extra_peers == 0:
+        raise ValueError("Add at least one peer (or set Dynamic Inbound Slots > 0) before starting or probing.")
 
     peers: list[PeerTarget] = []
     seen: set[str] = set()
@@ -140,16 +145,20 @@ def build_host_config_from_dict(data: dict[str, Any]) -> HostConfig:
 
     model = str(data.get("model", "")).strip()
     if not model:
-        raise ValueError("Model folder cannot be empty.")
+        raise ValueError("Model path cannot be empty.")
+
+    device = _validate_device_preference(data.get("device", "auto"))
 
     return HostConfig(
         model=model,
         listen_port=int(data.get("listen_port", 5000)),
         peers=peers,
         generation=gen,
+        device=device,
         auth_token=str(data.get("auth_token", "")).strip() or None,
         routing=str(data.get("routing", "auto")).strip(),
         peer_wait_timeout=float(data.get("peer_wait_timeout", 300)),
+        accept_extra_peers=accept_extra_peers,
     )
 
 
@@ -271,10 +280,12 @@ class DesktopAPI:
         except Exception:
             host_cfg = {
                 "model": "models/Qwen2.5-0.5B-Instruct",
+                "device": "auto",
                 "listen_port": 5000,
                 "auth_token": "",
                 "routing": "auto",
                 "peer_wait_timeout": 300,
+                "accept_extra_peers": 0,
                 "peers": [{"name": "kaggle-1", "mode": "inbound", "address": "", "port": 5001}],
                 "generation": {
                     "max_tokens": 512,
@@ -311,7 +322,10 @@ class DesktopAPI:
             "host_config": host_cfg,
             "peer_path": "config/peer.yaml",
             "peer_config": peer_cfg,
-            "hardware": self.detect_hardware("auto"),
+            "hardware": self.detect_hardware(host_cfg.get("device", "auto")),
+            "peer_hardware": self.detect_hardware(peer_cfg.get("device", "auto")),
+            "devices": self.list_devices(),
+            "network": self.get_network_info(),
             "setup": check_environment(),
         }
 
@@ -337,6 +351,8 @@ class DesktopAPI:
                     install_python(emit_line)
                 elif action == "install_requirements":
                     install_requirements(emit_line)
+                elif action == "install_vulkan":
+                    install_vulkan_support(emit_line)
                 elif action == "install_tailscale":
                     install_tailscale(emit_line)
                 elif action == "tailscale_login":
@@ -403,6 +419,96 @@ class DesktopAPI:
 
         return {"ok": True, "role": role, "state": self.get_initial_state()}
 
+    def list_devices(self) -> list[dict[str, Any]]:
+        """Enumerate selectable compute devices (auto, CUDA, Vulkan AMD/GPU, CPU)."""
+        import torch
+
+        items: list[dict[str, Any]] = []
+        auto_hw = self.detect_hardware("auto")
+        items.append(
+            {
+                "value": "auto",
+                "label": f"auto ({auto_hw.get('type', 'cpu').upper()}: {auto_hw.get('name', 'cpu')})",
+                "type": auto_hw.get("type", "cpu"),
+                "name": auto_hw.get("name", "cpu"),
+                "free_mem": auto_hw.get("free_mem", "-"),
+            }
+        )
+
+        if torch.cuda.is_available():
+            for i in range(torch.cuda.device_count()):
+                free_b, _ = torch.cuda.mem_get_info(i)
+                name = str(torch.cuda.get_device_name(i))
+                items.append(
+                    {
+                        "value": f"cuda:{i}",
+                        "label": f"cuda:{i} — {name} ({_fmt_mem(free_b)} free)",
+                        "type": "cuda",
+                        "name": name,
+                        "free_mem": _fmt_mem(free_b),
+                    }
+                )
+
+        try:
+            from src.model.vulkan_backend import list_vulkan_devices
+
+            for vk in list_vulkan_devices():
+                kind = "Discrete" if vk.is_discrete else "iGPU"
+                items.append(
+                    {
+                        "value": f"vulkan:{vk.index}",
+                        "label": f"vulkan:{vk.index} — {vk.description} ({kind}, {_fmt_mem(vk.free_bytes)} free)",
+                        "type": "vulkan",
+                        "name": vk.description,
+                        "free_mem": _fmt_mem(vk.free_bytes),
+                    }
+                )
+        except Exception:
+            pass
+
+        cpu_hw = self.detect_hardware("cpu")
+        items.append(
+            {
+                "value": "cpu",
+                "label": f"cpu — System RAM ({cpu_hw.get('free_mem', '-')} free)",
+                "type": "cpu",
+                "name": "cpu",
+                "free_mem": cpu_hw.get("free_mem", "-"),
+            }
+        )
+        return items
+
+    def get_network_info(self) -> dict[str, Any]:
+        """Return local LAN IPv4 addresses and Tailscale status for quick-connect hints."""
+        import socket
+
+        from src.gui.setup_wizard import check_tailscale_status
+
+        lan_ips: list[str] = []
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                primary = s.getsockname()[0]
+                if primary and not primary.startswith("127."):
+                    lan_ips.append(primary)
+        except OSError:
+            pass
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, family=socket.AF_INET):
+                ip = info[4][0]
+                if ip and not ip.startswith(("127.", "169.254.", "100.")) and ip not in lan_ips:
+                    lan_ips.append(ip)
+        except OSError:
+            pass
+
+        ts = check_tailscale_status()
+        return {
+            "lan_ips": lan_ips,
+            "tailscale_ip": ts.get("ip", ""),
+            "tailscale_dns": ts.get("dns_name", ""),
+            "funnel_active": bool(ts.get("funnel_active", False)),
+        }
+
     def detect_hardware(self, device_pref: str = "auto") -> dict[str, Any]:
         try:
             dev = resolve_device(device_pref)
@@ -437,6 +543,17 @@ class DesktopAPI:
         res = self._window.create_file_dialog(webview.FileDialog.FOLDER)
         return str(res[0]) if res else None
 
+    def browse_gguf(self) -> str | None:
+        if self._window is None:
+            return None
+        import webview
+
+        res = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            file_types=("GGUF models (*.gguf)", "All files (*.*)"),
+        )
+        return str(res[0]) if res else None
+
     def load_host_yaml(self, path: str) -> dict[str, Any]:
         cfg = load_host_config(Path(path.strip()))
         return {"ok": True, "config": _host_config_to_dict(cfg)}
@@ -447,6 +564,7 @@ class DesktopAPI:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "model": cfg.model,
+            "device": cfg.device,
             "listen_port": cfg.listen_port,
             "routing": cfg.routing,
             "peer_wait_timeout": int(cfg.peer_wait_timeout),
@@ -468,6 +586,8 @@ class DesktopAPI:
                 "system_prompt": cfg.generation.system_prompt,
             },
         }
+        if cfg.accept_extra_peers > 0:
+            payload["accept_extra_peers"] = int(cfg.accept_extra_peers)
         if cfg.auth_token:
             payload["auth_token"] = cfg.auth_token
         out_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
@@ -553,7 +673,7 @@ class DesktopAPI:
                     "name": s.name,
                     "address": f"{s.address}:{s.port}" if ":" not in s.address else s.address,
                     "reachable": s.reachable,
-                    "device": s.device_type,
+                    "device": f"{s.device_type} ({s.device_name})" if s.device_name else s.device_type,
                     "free_mem": _fmt_mem(s.free_memory_bytes) if s.free_memory_bytes > 0 else "-",
                     "detail": s.error or "Ready for connection",
                 }

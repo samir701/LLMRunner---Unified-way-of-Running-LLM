@@ -30,6 +30,7 @@ hiddenimports = [
     "src.model.loader",
     "src.model.shard",
     "src.model.engine",
+    "src.model.vulkan_backend",
     "src.host",
     "src.host.coordinator",
     "src.host.session",
@@ -63,6 +64,15 @@ for pkg in (
     datas += p_datas
     binaries += p_bins
     hiddenimports += p_hidden
+
+for opt_pkg in ("llama_cpp", "gguf"):
+    try:
+        p_datas, p_bins, p_hidden = collect_all(opt_pkg)
+        datas += p_datas
+        binaries += p_bins
+        hiddenimports += p_hidden
+    except Exception:
+        pass
 
 hiddenimports += collect_submodules("transformers.models.qwen2")
 hiddenimports += collect_submodules("transformers.models.llama")

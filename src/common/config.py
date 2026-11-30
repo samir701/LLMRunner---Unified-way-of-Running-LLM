@@ -56,9 +56,11 @@ class HostConfig:
     listen_port: int
     peers: list[PeerTarget]
     generation: GenerationConfig = field(default_factory=GenerationConfig)
+    device: str = "auto"  # "auto", "cpu", "cuda[:idx]", or "vulkan[:idx]"
     auth_token: str | None = None
     routing: str = "auto"  # "auto", "direct", or "host_relay"
     peer_wait_timeout: float = 300.0
+    accept_extra_peers: int = 0  # Optional count of dynamic authenticated inbound peers
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,86 @@ class PeerConfig:
     host_transport: str = "tcp"  # "tcp", "ws", or "wss" (for port 443 / Cloudflare Tunnel)
     auth_token: str | None = None
     socks5_proxy: str | None = None  # Optional "host:port", e.g. "127.0.0.1:1055" for Tailscale userspace
+
+
+def _validate_device_preference(raw: Any) -> str:
+    device = str(raw or "auto").strip()
+    if device in ("auto", "cpu", "cuda", "vulkan", "llama-cpu", "hybrid", "phone"):
+        return device
+    if device.startswith(("cuda:", "vulkan:", "hybrid:")):
+        _, idx_str = device.split(":", 1)
+        if idx_str.isdigit():
+            return device
+    raise ValueError(
+        f"Unsupported device '{device}'. Use 'auto', 'cpu', 'cuda[:idx]', "
+        "'vulkan[:idx]', 'llama-cpu', 'hybrid', or 'phone'."
+    )
+
+
+def parse_connect_url(url: str) -> tuple[str, int, str]:
+    """Parse `wss://host[:port]`, `ws://host[:port]`, or `tcp://host[:port]` into `(host, port, transport)`."""
+    text = url.strip()
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        transport = scheme.lower()
+        if transport not in ("tcp", "ws", "wss"):
+            raise ValueError(f"Unsupported scheme '{scheme}'. Use 'wss://', 'ws://', or 'tcp://'.")
+    else:
+        transport = "tcp"
+        rest = text
+
+    rest = rest.split("/", 1)[0]
+    default_port = 443 if transport == "wss" else 5000
+    if rest.startswith("["):
+        end = rest.find("]")
+        if end == -1:
+            raise ValueError(f"Invalid IPv6 endpoint '{url}'.")
+        host = rest[1:end]
+        tail = rest[end + 1 :]
+        if tail.startswith(":"):
+            port = int(tail[1:])
+        elif not tail:
+            port = default_port
+        else:
+            raise ValueError(f"Invalid endpoint '{url}'.")
+    elif ":" in rest:
+        host, port_s = rest.rsplit(":", 1)
+        port = int(port_s)
+    else:
+        host = rest
+        port = default_port
+
+    if not host.strip():
+        raise ValueError(f"Missing host in connection string '{url}'.")
+    return host.strip(), port, transport
+
+
+def parse_peer_spec(spec: str, fallback_index: int = 1) -> PeerTarget:
+    """Parse CLI `--peer` spec: `'name=inbound'`, `'name=host:port'`, `'inbound'`, or `'host:port'`."""
+    raw = spec.strip()
+    if "=" in raw:
+        name, target_str = raw.split("=", 1)
+        name = name.strip()
+        target_str = target_str.strip()
+    else:
+        target_str = raw
+        name = f"peer-{fallback_index}"
+
+    if not name:
+        raise ValueError(f"Empty peer name in '{spec}'.")
+    if target_str.lower() == "inbound":
+        return PeerTarget(name=name, mode="inbound")
+
+    if ":" not in target_str:
+        raise ValueError(
+            f"Invalid peer target '{spec}'. Use 'name=inbound' or 'name=host:port'."
+        )
+    host, port_s = target_str.rsplit(":", 1)
+    if not host.strip() or not port_s.strip().isdigit():
+        raise ValueError(
+            f"Invalid peer address '{spec}'. Use 'name=host:port' (e.g. 'amd-lan=192.168.1.21:5001')."
+        )
+    return PeerTarget(name=name, address=host.strip(), port=int(port_s), mode="outbound")
 
 
 def _read_yaml(path: str | Path) -> dict[str, Any]:
@@ -101,14 +183,19 @@ def load_host_config(path: str | Path) -> HostConfig:
     if auth_token is not None:
         auth_token = str(auth_token)
 
+    device = _validate_device_preference(data.get("device", "auto"))
+
     routing = str(data.get("routing", "auto"))
     if routing not in ("auto", "direct", "host_relay"):
         raise ValueError(f"Invalid routing '{routing}'. Use 'auto', 'direct', or 'host_relay'.")
 
     peer_wait_timeout = float(data.get("peer_wait_timeout", 300.0))
+    accept_extra_peers = max(0, int(data.get("accept_extra_peers", 0)))
 
     raw_peers = data.get("peers")
-    if not isinstance(raw_peers, list) or len(raw_peers) == 0:
+    if raw_peers is None:
+        raw_peers = []
+    if not isinstance(raw_peers, list) or (len(raw_peers) == 0 and accept_extra_peers == 0):
         raise ValueError("Host config must specify at least one peer under 'peers'.")
 
     peers: list[PeerTarget] = []
@@ -175,9 +262,11 @@ def load_host_config(path: str | Path) -> HostConfig:
         listen_port=listen_port,
         peers=peers,
         generation=generation,
+        device=device,
         auth_token=auth_token,
         routing=routing,
         peer_wait_timeout=peer_wait_timeout,
+        accept_extra_peers=accept_extra_peers,
     )
 
 
@@ -194,9 +283,7 @@ def load_peer_config(path: str | Path) -> PeerConfig:
     if not model or not isinstance(model, str):
         raise ValueError("Peer config must specify a non-empty 'model' path.")
 
-    device = str(data.get("device", "auto"))
-    if device not in ("auto", "cpu", "cuda") and not device.startswith("cuda:"):
-        raise ValueError(f"Unsupported device '{device}'. Use 'auto', 'cpu', or 'cuda[:idx]'.")
+    device = _validate_device_preference(data.get("device", "auto"))
 
     raw_layers = data.get("layers")
     layers: tuple[int, int] | None = None

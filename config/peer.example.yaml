@@ -1,7 +1,7 @@
 name: "peer-1"
 listen_port: 5001                # Used in LAN listen mode (when host_address is omitted)
 model: "models/<model-name>"
-device: "auto"                   # auto = GPU if available, else CPU
+device: "auto"                   # auto (CUDA -> Vulkan / Phone Hybrid -> CPU), vulkan[:idx], hybrid/phone (GPU+CPU+RAM), llama-cpu, cpu
 # layers: [10, 20]               # optional - 0-based inclusive [start, end]; if omitted, host assigns it
 
 # --- For Global / WAN / Kaggle / NAT peers (connect outbound to host) ---

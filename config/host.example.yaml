@@ -1,4 +1,5 @@
 model: "models/<model-name>"
+# device: "auto"                 # auto (CUDA -> Vulkan AMD/GPU -> CPU), cuda[:idx], vulkan[:idx], or cpu
 listen_port: 5000                # Inbound peers (Kaggle / remote friends) connect here
 # auth_token: "my-secret-token"  # Recommended when accepting global/WAN peers
 # routing: "auto"                # "auto" (uses host_relay if any peer is inbound), "direct", or "host_relay"

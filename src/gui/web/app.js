@@ -9,6 +9,8 @@ let state = {
   downloadTarget: "host",
   activeAssistantBubble: null,
   activeAssistantRaw: "",
+  network: {},
+  devices: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -81,14 +83,78 @@ document.querySelectorAll(".subtab").forEach((tab) => {
 // Host Config & Peers
 // ------------------------------------------------------------------
 
+function populateDeviceSelect(selectId, devices, selectedValue) {
+  const sel = $(selectId);
+  if (!sel || !Array.isArray(devices) || devices.length === 0) return;
+  const current = selectedValue || sel.value || "auto";
+  sel.innerHTML = "";
+  const seen = new Set();
+  devices.forEach((d) => {
+    const opt = document.createElement("option");
+    opt.value = d.value;
+    opt.textContent = d.label;
+    sel.appendChild(opt);
+    seen.add(d.value);
+  });
+  [
+    ["vulkan", "vulkan (AMD/GPU — Discrete Preferred)"],
+    ["cuda", "cuda (NVIDIA GPU)"],
+  ].forEach(([val, lbl]) => {
+    if (!seen.has(val)) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = lbl;
+      sel.appendChild(opt);
+      seen.add(val);
+    }
+  });
+  if (!seen.has(current)) {
+    const opt = document.createElement("option");
+    opt.value = current;
+    opt.textContent = current;
+    sel.appendChild(opt);
+  }
+  sel.value = current;
+}
+
+function updateHostQuickConnect() {
+  const box = $("hostQuickConnectBox");
+  if (!box) return;
+  const net = state.network || {};
+  const port = Number($("hostListenPort").value || 5000);
+  const model = ($("hostModel").value || "models/Qwen2.5-0.5B-Instruct").trim();
+  const tok = ($("hostAuthToken").value || "").trim();
+  const tokFlag = tok ? ` --token ${tok}` : "";
+  const inbound = (state.hostPeers || []).find((p) => p.mode === "inbound");
+  const sampleName = inbound ? inbound.name : "peer-1";
+  const lines = [];
+  if ((net.lan_ips || []).length > 0) {
+    lines.push(`# Local LAN Peer (AMD Vulkan / NVIDIA CUDA / CPU):\npython -m src.cli peer -n ${sampleName} -m ${model} --connect tcp://${net.lan_ips[0]}:${port}${tokFlag} -d auto`);
+  }
+  if (net.tailscale_ip) {
+    lines.push(`# Global WAN Peer (Tailscale TCP):\npython -m src.cli peer -n ${sampleName} -m ${model} --connect tcp://${net.tailscale_ip}:${port}${tokFlag} -d auto`);
+    lines.push(`# Kaggle Notebook (Tailscale SOCKS5 TCP):\npython -m src.cli peer -n kaggle-1 -m ${model} --connect tcp://${net.tailscale_ip}:${port} --socks5 127.0.0.1:1055${tokFlag} -d cuda`);
+  }
+  if (net.tailscale_dns) {
+    lines.push(`# Kaggle / NAT Peer (Tailscale Funnel WSS port 443):\npython -m src.cli peer -n kaggle-1 -m ${model} --connect wss://${net.tailscale_dns}:443${tokFlag} -d cuda`);
+  }
+  if (lines.length === 0) {
+    lines.push(`python -m src.cli peer -n ${sampleName} -m ${model} --connect tcp://<HOST_IP>:${port}${tokFlag} -d auto`);
+  }
+  box.textContent = lines.join("\n\n");
+}
+
 function applyHostConfig(cfg) {
   $("hostModel").value = cfg.model || "";
+  if ($("hostDevice")) populateDeviceSelect("hostDevice", state.devices, cfg.device || "auto");
   $("hostListenPort").value = cfg.listen_port ?? 5000;
   $("hostAuthToken").value = cfg.auth_token || "";
   $("hostRouting").value = cfg.routing || "auto";
   $("hostWaitTimeout").value = cfg.peer_wait_timeout ?? 300;
+  if ($("hostExtraPeers")) $("hostExtraPeers").value = cfg.accept_extra_peers ?? 0;
   state.hostPeers = (cfg.peers || []).map((p) => ({ ...p }));
   renderPeersList();
+  updateHostQuickConnect();
 
   const g = cfg.generation || {};
   $("genMaxTokens").value = g.max_tokens ?? 512;
@@ -103,10 +169,12 @@ function applyHostConfig(cfg) {
 function collectHostConfig() {
   return {
     model: $("hostModel").value.trim(),
+    device: $("hostDevice") ? $("hostDevice").value : "auto",
     listen_port: Number($("hostListenPort").value || 5000),
     auth_token: $("hostAuthToken").value.trim(),
     routing: $("hostRouting").value,
     peer_wait_timeout: Number($("hostWaitTimeout").value || 300),
+    accept_extra_peers: Number($("hostExtraPeers") ? $("hostExtraPeers").value || 0 : 0),
     peers: state.hostPeers,
     generation: {
       max_tokens: Number($("genMaxTokens").value || 512),
@@ -163,7 +231,7 @@ $("peerConnLanBtn").addEventListener("click", () => setPeerConnMode("lan"));
 function applyPeerConfig(cfg) {
   $("peerName").value = cfg.name || "peer-1";
   $("peerModel").value = cfg.model || "";
-  $("peerDevice").value = cfg.device || "auto";
+  populateDeviceSelect("peerDevice", state.devices, cfg.device || "auto");
   $("peerLayerStart").value = cfg.layer_start ?? "";
   $("peerLayerEnd").value = cfg.layer_end ?? "";
   $("peerListenPort").value = cfg.listen_port ?? 5001;
@@ -437,8 +505,45 @@ function setupBindings() {
   };
   $("hostBrowseModelBtn").onclick = async () => {
     const p = await window.pywebview.api.browse_folder();
-    if (p) $("hostModel").value = p;
+    if (p) {
+      $("hostModel").value = p;
+      updateHostQuickConnect();
+    }
   };
+  if ($("hostBrowseGgufBtn")) {
+    $("hostBrowseGgufBtn").onclick = async () => {
+      const p = await window.pywebview.api.browse_gguf();
+      if (p) {
+        $("hostModel").value = p;
+        updateHostQuickConnect();
+      }
+    };
+  }
+  if ($("hostDevice")) {
+    $("hostDevice").onchange = async () => {
+      const hw = await window.pywebview.api.detect_hardware($("hostDevice").value);
+      if ($("hostHwInfo")) {
+        $("hostHwInfo").textContent = hw.ok
+          ? `Host GPU/Mem: ${hw.name} (${hw.type.toUpperCase()} • ${hw.free_mem} free)`
+          : `Device unavailable: ${hw.name}`;
+      }
+    };
+  }
+  ["hostListenPort", "hostAuthToken", "hostModel"].forEach((id) => {
+    $(id)?.addEventListener("input", updateHostQuickConnect);
+  });
+  if ($("copyQuickConnectBtn")) {
+    $("copyQuickConnectBtn").onclick = async () => {
+      const txt = $("hostQuickConnectBox")?.textContent || "";
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("Peer CLI commands copied!", "success");
+      } catch {
+        showToast("Copy from box below", "info");
+      }
+    };
+  }
 
   // Host Controls
   $("probePeersBtn").onclick = async () => {
@@ -508,6 +613,24 @@ function setupBindings() {
     const p = await window.pywebview.api.browse_folder();
     if (p) $("peerModel").value = p;
   };
+  if ($("peerBrowseGgufBtn")) {
+    $("peerBrowseGgufBtn").onclick = async () => {
+      const p = await window.pywebview.api.browse_gguf();
+      if (p) $("peerModel").value = p;
+    };
+  }
+  if ($("peerConnectUrl")) {
+    $("peerConnectUrl").addEventListener("input", () => {
+      const raw = $("peerConnectUrl").value.trim();
+      const m = raw.match(/^(wss|ws|tcp):\/\/([^:/]+)(?::(\d+))?/i);
+      if (m) {
+        const scheme = m[1].toLowerCase();
+        $("peerTransport").value = scheme;
+        $("peerHostAddr").value = m[2];
+        $("peerHostPort").value = m[3] ? Number(m[3]) : (scheme === "wss" ? 443 : 5000);
+      }
+    });
+  }
   $("peerDevice").onchange = async () => {
     const hw = await window.pywebview.api.detect_hardware($("peerDevice").value);
     $("peerHwName").textContent = hw.name;
@@ -583,6 +706,9 @@ function setupBindings() {
 
   $("wizInstallPythonBtn").onclick = () => runWizardAction("install_python");
   $("wizInstallDepsBtn").onclick = () => runWizardAction("install_requirements");
+  if ($("wizInstallVulkanBtn")) {
+    $("wizInstallVulkanBtn").onclick = () => runWizardAction("install_vulkan");
+  }
   $("wizInstallTsBtn").onclick = () => runWizardAction("install_tailscale");
   $("wizLoginTsBtn").onclick = () => runWizardAction("tailscale_login");
   $("wizFunnelTsBtn").onclick = () =>
@@ -646,12 +772,13 @@ function setWizardBusy(busy) {
   [
     "wizInstallPythonBtn",
     "wizInstallDepsBtn",
+    "wizInstallVulkanBtn",
     "wizInstallTsBtn",
     "wizLoginTsBtn",
     "wizFunnelTsBtn",
     "wizFunnelOffBtn",
   ].forEach((id) => {
-    $(id).disabled = busy;
+    if ($(id)) $(id).disabled = busy;
   });
 }
 
@@ -679,10 +806,17 @@ function renderSetupStatus(setup) {
   const venvSummary = deps.venv_ok
     ? "All packages installed in .venv"
     : `Missing in .venv: ${(deps.venv_missing || []).join(", ")}`;
+  const gpu = setup.gpu || {};
+  const cudaSummary = gpu.cuda_available ? `Yes (${(gpu.cuda_devices || []).join(", ")})` : "No";
+  const vkSummary = gpu.vulkan_available
+    ? (gpu.vulkan_devices || []).map((d) => `${d.selector} ${d.name} (${d.free_mem})`).join(", ")
+    : (gpu.vulkan_installed ? "llama_cpp installed, 0 Vulkan devices" : "Not installed (click Install AMD Vulkan Support)");
   $("wizDepsDetails").textContent = [
     `App / EXE Runtime   : ${deps.ok ? "All 9 core packages ready" : `Missing: ${deps.missing.join(", ")}`}`,
     `Loaded Versions     : ${verPairs || "-"}`,
     `Local .venv Status  : ${venvSummary}`,
+    `NVIDIA CUDA         : ${cudaSummary}`,
+    `AMD / Vulkan GPU    : ${vkSummary}`,
     `requirements.txt    : ${deps.requirements_exists ? "Found" : "Not found"}`,
   ].join("\n");
 
@@ -732,14 +866,24 @@ window.addEventListener("pywebviewready", async () => {
   setupBindings();
   try {
     const init = await window.pywebview.api.get_initial_state();
+    state.devices = init.devices || [];
+    state.network = init.network || {};
     $("hostCfgPath").value = init.host_path;
     applyHostConfig(init.host_config);
     $("peerCfgPath").value = init.peer_path;
     applyPeerConfig(init.peer_config);
     if (init.hardware) {
-      $("peerHwName").textContent = init.hardware.name;
-      $("peerHwType").textContent = (init.hardware.type || "cpu").toUpperCase();
-      $("peerHwMem").textContent = init.hardware.free_mem;
+      if ($("hostHwInfo")) {
+        $("hostHwInfo").textContent = init.hardware.ok
+          ? `Host GPU/Mem: ${init.hardware.name} (${(init.hardware.type || "cpu").toUpperCase()} • ${init.hardware.free_mem} free)`
+          : `Device unavailable: ${init.hardware.name}`;
+      }
+    }
+    const peerHw = init.peer_hardware || init.hardware;
+    if (peerHw) {
+      $("peerHwName").textContent = peerHw.name;
+      $("peerHwType").textContent = (peerHw.type || "cpu").toUpperCase();
+      $("peerHwMem").textContent = peerHw.free_mem;
     }
     if (init.setup) {
       renderSetupStatus(init.setup);

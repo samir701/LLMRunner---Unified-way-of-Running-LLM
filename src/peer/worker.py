@@ -62,11 +62,13 @@ class ShardWorker:
 
         try:
             t_start = time.perf_counter()
+            decode_device = getattr(self.engine.shard, "tensor_device", self.engine.shard.device)
             hidden = decode_tensor(
                 msg.payload,
                 shape=shape,
                 dtype=dtype,
-                device=self.engine.shard.device,
+                device=decode_device,
+                as_numpy=bool(getattr(self.engine.shard, "prefers_numpy", False)),
             )
             out = self.engine.forward_shard(
                 hidden,
@@ -151,3 +153,8 @@ class ShardWorker:
         self.engine.clear_session()
         self._session_sampling.clear()
         self._session_generated_ids.clear()
+
+    def close(self) -> None:
+        """Clear caches and release loaded shard/device resources."""
+        self.clear_caches()
+        self.engine.close()

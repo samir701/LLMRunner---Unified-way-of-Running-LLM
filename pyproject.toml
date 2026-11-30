@@ -18,6 +18,12 @@ dependencies = [
     "pywebview>=5.0,<7.0",
 ]
 
+[project.optional-dependencies]
+vulkan = [
+    "llama-cpp-python>=0.3.30",
+    "gguf>=0.14.0",
+]
+
 [project.scripts]
 llmrun = "src.cli:app"
 llmrun-gui = "src.gui.app:main"

@@ -35,12 +35,31 @@ class NodeMemoryInfo:
     fixed_layers: tuple[int, int] | None = None
 
 
+_GPU_DEVICE_TYPES = frozenset({"cuda", "vulkan", "hybrid"})
+
+
 def gpu_tier_multiplier(device_type: str, device_name: str = "") -> float:
-    """Compute a relative throughput multiplier based on device type and GPU model."""
+    """Compute a relative throughput multiplier based on device type and GPU/mobile SoC model."""
+    upper = device_name.upper()
+    if device_type in ("vulkan", "hybrid"):
+        if any(
+            tag in upper
+            for tag in ("ADRENO", "MALI", "XCLIPSE", "IMMORTALIS", "POWERVR", "QUALCOMM", "ANDROID")
+        ):
+            return 0.45 if device_type == "hybrid" else 0.40
+        if any(tag in upper for tag in ("RX 7900", "RADEON PRO W7", "RADEON VII")):
+            return 2.2
+        if any(tag in upper for tag in ("RX 7800", "RX 7700", "RX 6950", "RX 6900", "RX 6800")):
+            return 1.6
+        if any(tag in upper for tag in ("RX 7600", "RX 6750", "RX 6700", "RX 6650", "RX 6600", "RX 5700", "RX 5600", "RX 5500")):
+            return 1.15
+        if any(tag in upper for tag in ("RADEON(TM) GRAPHICS", "VEGA", "RADEON GRAPHICS")) and "RX" not in upper:
+            return 0.65
+        return 0.9 if device_type == "hybrid" else 1.0
+
     if device_type != "cuda":
         return 1.0
 
-    upper = device_name.upper()
     if any(tag in upper for tag in ("H100", "H200", "B100", "B200")):
         return 3.0
     if any(tag in upper for tag in ("A100", "RTX 5090", "RTX 4090", "L40")):
@@ -114,8 +133,8 @@ def compute_shard_assignments(
         validate_layer_ranges(all_ranges, total_layers)
         return all_ranges
 
-    has_gpu = any(n.device_type == "cuda" for n in nodes)
-    has_cpu = any(n.device_type != "cuda" for n in nodes)
+    has_gpu = any(n.device_type in _GPU_DEVICE_TYPES for n in nodes)
+    has_cpu = any(n.device_type not in _GPU_DEVICE_TYPES for n in nodes)
 
     # Give every node at least 1 layer first.
     remaining = total_layers - len(nodes)
@@ -126,7 +145,7 @@ def compute_shard_assignments(
             # Keep CPU-only nodes at 1 layer so GPU peers handle the heavy compute.
             weights = [
                 max(1.0, n.free_memory_bytes * gpu_tier_multiplier(n.device_type, n.device_name))
-                if n.device_type == "cuda"
+                if n.device_type in _GPU_DEVICE_TYPES
                 else 0.0
                 for n in nodes
             ]

@@ -104,11 +104,12 @@
 
           <!-- Step 2: Packages -->
           <div class="wiz-pane" id="wizPane2">
-            <h3>Step 2 — Install <code>requirements.txt</code></h3>
-            <p class="wiz-desc">Installs <code>torch</code>, <code>transformers</code>, <code>safetensors</code>, <code>pywebview</code>, <code>typer</code>, and <code>rich</code> into <code>.venv</code> for CLI &amp; development use.</p>
+            <h3>Step 2 — Install <code>requirements.txt</code> &amp; GPU Backends</h3>
+            <p class="wiz-desc">Installs core runtime packages into <code>.venv</code> for CLI &amp; development, plus optional <strong>AMD / Vulkan</strong> (<code>llama.cpp</code> + Vulkan) GPU support without ROCm.</p>
             <div class="wiz-status-box" id="wizDepsDetails">Checking packages...</div>
             <div class="wiz-actions">
               <button class="btn btn-primary" id="wizInstallDepsBtn">Create .venv &amp; Install requirements.txt</button>
+              <button class="btn btn-accent" id="wizInstallVulkanBtn">Install AMD Vulkan Support (.venv)</button>
               <button class="btn btn-ghost" onclick="setWizardStep(3)">Next: Tailscale →</button>
             </div>
           </div>
@@ -205,12 +206,29 @@
           <button class="btn-xs btn-accent" id="hostDownloadBtn">+ Download HF</button>
         </div>
         <label class="field">
-          <span>Model Folder</span>
+          <span>Model Folder or .gguf</span>
           <div class="input-row">
             <input type="text" id="hostModel" placeholder="models/Qwen2.5-0.5B-Instruct" />
-            <button class="btn-xs" id="hostBrowseModelBtn">...</button>
+            <button class="btn-xs" id="hostBrowseModelBtn" title="Choose HF Folder">...</button>
+            <button class="btn-xs" id="hostBrowseGgufBtn" title="Choose .gguf File">.gguf</button>
           </div>
         </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Host Compute Device</span>
+            <select id="hostDevice">
+              <option value="auto">auto (CUDA / Vulkan / CPU)</option>
+              <option value="vulkan">vulkan (AMD/GPU)</option>
+              <option value="cuda">cuda (NVIDIA GPU)</option>
+              <option value="cpu">cpu</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Dynamic Inbound</span>
+            <input type="number" min="0" id="hostExtraPeers" value="0" title="Accept N dynamic authenticated peers without pre-naming" />
+          </label>
+        </div>
+        <div class="muted" id="hostHwInfo" style="font-size:11.5px; margin:-4px 0 8px;">Detecting host GPU...</div>
         <div class="grid-2">
           <label class="field">
             <span>Listen Port</span>
@@ -342,6 +360,12 @@
           <div class="probe-grid" id="probeResults">
             <div class="empty-box">Click <strong>Check Status</strong> to test configured peers.</div>
           </div>
+
+          <div class="section-label" style="margin-top: 20px;">
+            CLI Peer Quick-Connect Commands
+            <button class="btn-xs btn-accent" id="copyQuickConnectBtn" style="margin-left:8px;">Copy Commands</button>
+          </div>
+          <pre class="log-console" id="hostQuickConnectBox" style="min-height:92px; max-height:150px;"></pre>
         </div>
       </div>
 
@@ -384,18 +408,20 @@
           <input type="text" id="peerName" value="peer-1" />
         </label>
         <label class="field">
-          <span>Model Folder</span>
+          <span>Model Folder or .gguf</span>
           <div class="input-row">
             <input type="text" id="peerModel" placeholder="models/Qwen2.5-0.5B-Instruct" />
-            <button class="btn-xs" id="peerBrowseModelBtn">...</button>
+            <button class="btn-xs" id="peerBrowseModelBtn" title="Choose HF Folder">...</button>
+            <button class="btn-xs" id="peerBrowseGgufBtn" title="Choose .gguf File">.gguf</button>
           </div>
         </label>
         <div class="grid-2">
           <label class="field">
             <span>Compute Device</span>
             <select id="peerDevice">
-              <option value="auto">auto (GPU if avail)</option>
-              <option value="cuda">cuda (GPU)</option>
+              <option value="auto">auto (CUDA / Vulkan / CPU)</option>
+              <option value="vulkan">vulkan (AMD/GPU)</option>
+              <option value="cuda">cuda (NVIDIA GPU)</option>
               <option value="cpu">cpu</option>
             </select>
           </label>
@@ -426,6 +452,10 @@
         </div>
 
         <div id="peerWanFields">
+          <label class="field">
+            <span>Quick URL (optional)</span>
+            <input type="text" id="peerConnectUrl" placeholder="wss://host.ts.net:443 or tcp://100.x.y.z:5000" />
+          </label>
           <label class="field">
             <span>Host Address</span>
             <input type="text" id="peerHostAddr" placeholder="e.g. host.ts.net or 192.168.1.10" />

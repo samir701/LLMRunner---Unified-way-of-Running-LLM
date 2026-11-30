@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import inspect
+from typing import Any
 
-import torch
-from transformers.cache_utils import DynamicCache
+try:
+    import torch
+    from transformers.cache_utils import DynamicCache
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    DynamicCache = None  # type: ignore[assignment]
 
 from src.model.loader import LoadedShard
+
+
+def _no_grad_dec(fn):
+    if torch is not None:
+        return torch.inference_mode()(fn)
+    return fn
 
 
 class KVCacheStore:
@@ -37,10 +48,18 @@ class KVCacheStore:
 
 
 class ShardEngine:
-    """Runs the forward pass for a single machine's LoadedShard."""
+    """Runs the forward pass for a single machine's LoadedShard or VulkanLoadedShard."""
 
-    def __init__(self, shard: LoadedShard) -> None:
+    def __init__(self, shard: LoadedShard | object) -> None:
         self.shard = shard
+        from src.model.vulkan_backend import VulkanLoadedShard, VulkanShardEngine
+
+        if isinstance(shard, VulkanLoadedShard):
+            self._vulkan: VulkanShardEngine | None = VulkanShardEngine(shard)
+            return
+
+        self._vulkan = None
+        assert isinstance(shard, LoadedShard)
         self.kv_store = KVCacheStore()
         self._neg_inf = torch.finfo(shard.dtype).min
         # Inspect layer forward signatures once instead of on every token/layer.
@@ -54,27 +73,31 @@ class ShardEngine:
                 "position_embeddings" in fwd_params,
             )
 
-    @torch.inference_mode()
-    def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+    @_no_grad_dec
+    def embed_tokens(self, input_ids: Any) -> Any:
         """Embed token IDs on the host (`is_first=True`)."""
+        if self._vulkan is not None:
+            return self._vulkan.embed_tokens(input_ids)
         if not self.shard.is_first or self.shard.embed_tokens is None:
             raise RuntimeError("embed_tokens() can only be called on the first shard (host).")
         ids = input_ids if input_ids.device == self.shard.device else input_ids.to(device=self.shard.device)
         return self.shard.embed_tokens(ids)
 
-    @torch.inference_mode()
+    @_no_grad_dec
     def forward_shard(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Any,
         session_id: str,
         token_pos: int,
-    ) -> torch.Tensor:
+    ) -> Any:
         """Run all layers in this shard on `hidden_states`.
 
         If `is_last` is True, applies final norm and `lm_head` and returns logits
         for the last sequence position `[batch, vocab_size]`. Otherwise returns
         hidden activations `[batch, seq_len, hidden_size]`.
         """
+        if self._vulkan is not None:
+            return self._vulkan.forward_shard(hidden_states, session_id=session_id, token_pos=token_pos)
         if hidden_states.device != self.shard.device or hidden_states.dtype != self.shard.dtype:
             hidden = hidden_states.to(device=self.shard.device, dtype=self.shard.dtype)
         else:
@@ -145,4 +168,12 @@ class ShardEngine:
 
     def clear_session(self, session_id: str | None = None) -> None:
         """Clear stored KV caches for a session (or all sessions)."""
+        if self._vulkan is not None:
+            self._vulkan.clear_session(session_id)
+            return
         self.kv_store.clear(session_id)
+
+    def close(self) -> None:
+        """Release underlying Vulkan/device resources if held."""
+        if self._vulkan is not None:
+            self._vulkan.close()
