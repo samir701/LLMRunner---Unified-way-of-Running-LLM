@@ -21,20 +21,14 @@ import json
 import logging
 import os
 from pathlib import Path
-import platform
 import re
-import struct
 import sys
 import tempfile
 import threading
 from typing import Any
 
 import numpy as np
-
-try:
-    import torch
-except ImportError:  # Android/Termux mobile peers can run without PyTorch.
-    torch = None  # type: ignore[assignment]
+import torch
 
 from src.model.shard import LayerRange
 
@@ -77,82 +71,6 @@ class GGUFModelMetadata:
     context_length: int
 
 
-def is_android_environment() -> bool:
-    """Return True when running inside Android / Termux."""
-    if os.environ.get("TERMUX_VERSION") or os.environ.get("ANDROID_ROOT") or os.environ.get("ANDROID_DATA"):
-        return True
-    if "android" in platform.platform().lower():
-        return True
-    return Path("/system/build.prop").exists()
-
-
-def is_mobile_gpu_name(description: str) -> bool:
-    """Return True for mobile/SoC GPUs (Adreno, Mali, Xclipse, Immortalis, PowerVR)."""
-    upper = (description or "").upper()
-    return any(
-        tag in upper
-        for tag in ("ADRENO", "MALI", "XCLIPSE", "IMMORTALIS", "POWERVR", "QUALCOMM", "APPLE")
-    )
-
-
-def get_system_ram_bytes() -> tuple[int, int]:
-    """Return `(available_bytes, total_bytes)` system RAM across Windows, Linux, and Android."""
-    if os.name == "nt":
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        stat = MEMORYSTATUSEX()
-        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-            return int(stat.ullAvailPhys), int(stat.ullTotalPhys)
-
-    meminfo = Path("/proc/meminfo")
-    if meminfo.exists():
-        avail_kb = 0
-        total_kb = 0
-        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("MemAvailable:"):
-                avail_kb = int(line.split()[1])
-            elif line.startswith("MemTotal:"):
-                total_kb = int(line.split()[1])
-        if avail_kb > 0 or total_kb > 0:
-            avail = avail_kb * 1024 if avail_kb > 0 else total_kb * 1024
-            total = total_kb * 1024 if total_kb > 0 else avail
-            return avail, total
-
-    return 4 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024
-
-
-def safe_mobile_memory_budget(avail_bytes: int) -> int:
-    """Reserve OS headroom on Android unified-memory devices to avoid Low Memory Killer."""
-    if not is_android_environment():
-        return int(avail_bytes)
-    reserve = min(int(1.5 * 1024**3), max(int(512 * 1024**2), int(avail_bytes * 0.25)))
-    return max(int(256 * 1024**2), int(avail_bytes) - reserve)
-
-
-def _optimal_cpu_threads() -> tuple[int, int]:
-    """Return `(decode_threads, batch_threads)` tuned for CPU / Android big.LITTLE cores."""
-    env_threads = os.environ.get("LLMRUN_THREADS")
-    if env_threads and env_threads.isdigit() and int(env_threads) > 0:
-        t = int(env_threads)
-        return t, t
-    cpus = os.cpu_count() or 4
-    decode_t = max(2, min(8, cpus - 1 if cpus >= 4 else cpus))
-    batch_t = max(2, cpus)
-    return decode_t, batch_t
-
-
 def _find_shared_lib(search_dirs: list[Path], names: list[str]) -> Path | None:
     for directory in search_dirs:
         if not directory.exists():
@@ -185,12 +103,6 @@ def _ensure_llama_and_ggml() -> tuple[Any, ctypes.CDLL, ctypes.CDLL]:
 
         pkg_dir = Path(llama_cpp.__file__).resolve().parent
         search_dirs = [pkg_dir / "lib", pkg_dir]
-        prefix_dir = os.environ.get("PREFIX")
-        if prefix_dir:
-            search_dirs.append(Path(prefix_dir) / "lib")
-        termux_lib = Path("/data/data/com.termux/files/usr/lib")
-        if termux_lib.exists():
-            search_dirs.append(termux_lib)
 
         if sys.platform == "win32":
             ggml_candidates = ["ggml.dll"]
@@ -255,15 +167,6 @@ def _ensure_llama_and_ggml() -> tuple[Any, ctypes.CDLL, ctypes.CDLL]:
         return _GGML_LIBS
 
 
-def is_llama_cpp_available() -> bool:
-    """Return True if `llama_cpp` and `ggml` shared libraries are loadable (CPU or GPU)."""
-    try:
-        _ensure_llama_and_ggml()
-        return True
-    except Exception:
-        return False
-
-
 def is_vulkan_available() -> bool:
     """Return True if llama.cpp + Vulkan is available with at least one Vulkan GPU."""
     try:
@@ -298,19 +201,8 @@ def list_vulkan_devices() -> list[VulkanDeviceInfo]:
         free_c = ctypes.c_size_t(0)
         total_c = ctypes.c_size_t(0)
         ggml_base.ggml_backend_dev_memory(dev, ctypes.byref(free_c), ctypes.byref(total_c))
-        free_b = int(free_c.value)
-        total_b = int(total_c.value)
-        if free_b <= 0 or total_b <= 0 or is_android_environment() or is_mobile_gpu_name(desc):
-            avail_sys, total_sys = get_system_ram_bytes()
-            safe_sys = safe_mobile_memory_budget(avail_sys)
-            if free_b <= 0:
-                free_b = safe_sys
-            elif is_android_environment():
-                free_b = min(free_b, safe_sys)
-            if total_b <= 0:
-                total_b = total_sys
         sort_rank = 0 if dev_type == _GGML_DEV_TYPE_GPU else 1
-        found.append((sort_rank, dev_idx, name, desc, dev_type, free_b, total_b))
+        found.append((sort_rank, dev_idx, name, desc, dev_type, int(free_c.value), int(total_c.value)))
 
     found.sort(key=lambda item: (item[0], item[1]))
     return [
@@ -422,62 +314,17 @@ def _add_dummy_token_embd(writer: Any, n_vocab: int, n_embd: int) -> None:
         writer.add_tensor("token_embd.weight", np.zeros((n_vocab, n_embd), dtype=np.float16))
 
 
-def _read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
-    with path.open("rb") as f:
-        header_len = struct.unpack("<Q", f.read(8))[0]
-        raw = f.read(header_len)
-    meta = json.loads(raw.decode("utf-8"))
-    meta.pop("__metadata__", None)
-    return meta, 8 + header_len
-
-
-class _PureNumpySafetensors:
-    """Zero-PyTorch reader for `.safetensors` supporting BF16, F16, and F32."""
-
-    _DTYPES: dict[str, tuple[Any, int]] = {
-        "F32": (np.float32, 4),
-        "F16": (np.float16, 2),
-        "BF16": (np.uint16, 2),
-        "I32": (np.int32, 4),
-        "I64": (np.int64, 8),
-        "U8": (np.uint8, 1),
-    }
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.meta, self.data_offset = _read_safetensors_header(path)
-        self._fp = path.open("rb")
-
-    def keys(self) -> list[str]:
-        return list(self.meta.keys())
-
-    def get_numpy(self, name: str, target_dtype: Any) -> np.ndarray:
-        entry = self.meta[name]
-        st_dtype = entry["dtype"]
-        shape = tuple(entry["shape"])
-        start, end = entry["data_offsets"]
-        np_dt, _ = self._DTYPES[st_dtype]
-        self._fp.seek(self.data_offset + start)
-        raw = self._fp.read(end - start)
-        arr = np.frombuffer(raw, dtype=np_dt).reshape(shape)
-        if st_dtype == "BF16":
-            arr_f32 = (arr.astype(np.uint32) << 16).view(np.float32)
-            return np.ascontiguousarray(arr_f32, dtype=target_dtype)
-        return np.ascontiguousarray(arr, dtype=target_dtype)
-
-    def close(self) -> None:
-        self._fp.close()
-
-
 def _find_safetensors_weight_map(model_dir: Path) -> dict[str, Path]:
+    from safetensors import safe_open
+
     index_path = model_dir / "model.safetensors.index.json"
     if index_path.exists():
         data = json.loads(index_path.read_text(encoding="utf-8"))
         return {k: model_dir / v for k, v in data.get("weight_map", {}).items()}
     single = model_dir / "model.safetensors"
     if single.exists():
-        meta, _ = _read_safetensors_header(single)
-        return {k: single for k in meta}
+        with safe_open(str(single), framework="pt", device="cpu") as f:
+            return {k: single for k in f.keys()}
     raise FileNotFoundError(
         f"No model.safetensors or model.safetensors.index.json found in {model_dir}."
     )
@@ -578,34 +425,19 @@ def _build_shard_gguf_from_hf(
         if k.startswith(prefix_tuple):
             by_file.setdefault(fpath, []).append(k)
 
+    from safetensors import safe_open
+
     handles: dict[Path, Any] = {}
-    use_torch_st = False
-    safe_open_fn: Any = None
-    if torch is not None:
-        try:
-            from safetensors import safe_open as _safe_open
-
-            safe_open_fn = _safe_open
-            use_torch_st = True
-        except ImportError:
-            use_torch_st = False
-
     try:
         for fpath in by_file:
-            if use_torch_st and safe_open_fn is not None:
-                handles[fpath] = safe_open_fn(str(fpath), framework="pt", device="cpu")
-            else:
-                handles[fpath] = _PureNumpySafetensors(fpath)
+            handles[fpath] = safe_open(str(fpath), framework="pt", device="cpu")
 
-        def load_np(tensor_name: str, np_dtype: Any) -> np.ndarray:
+        def load_np(tensor_name: str, dtype: torch.dtype) -> np.ndarray:
             fpath = weight_map[tensor_name]
-            if use_torch_st and torch is not None:
-                t_dt = torch.float16 if np_dtype == np.float16 else torch.float32
-                return handles[fpath].get_tensor(tensor_name).to(dtype=t_dt).contiguous().numpy()
-            return handles[fpath].get_numpy(tensor_name, np_dtype)
+            return handles[fpath].get_tensor(tensor_name).to(dtype=dtype).contiguous().numpy()
 
         if is_first:
-            writer.add_tensor("token_embd.weight", load_np("model.embed_tokens.weight", np.float16))
+            writer.add_tensor("token_embd.weight", load_np("model.embed_tokens.weight", torch.float16))
         else:
             _add_dummy_token_embd(writer, n_vocab=n_vocab, n_embd=n_embd)
 
@@ -617,35 +449,35 @@ def _build_shard_gguf_from_hf(
         ]
         for new_idx, old_idx in enumerate(range(layer_range.start, layer_range.end + 1)):
             base = f"model.layers.{old_idx}"
-            writer.add_tensor(f"blk.{new_idx}.attn_norm.weight", load_np(f"{base}.input_layernorm.weight", np.float32))
+            writer.add_tensor(f"blk.{new_idx}.attn_norm.weight", load_np(f"{base}.input_layernorm.weight", torch.float32))
             writer.add_tensor(
                 f"blk.{new_idx}.ffn_norm.weight",
-                load_np(f"{base}.post_attention_layernorm.weight", np.float32),
+                load_np(f"{base}.post_attention_layernorm.weight", torch.float32),
             )
             for hf_name, gg_name in attn_proj_map:
                 w_key = f"{base}.self_attn.{hf_name}.weight"
-                writer.add_tensor(f"blk.{new_idx}.{gg_name}.weight", load_np(w_key, np.float16))
+                writer.add_tensor(f"blk.{new_idx}.{gg_name}.weight", load_np(w_key, torch.float16))
                 b_key = f"{base}.self_attn.{hf_name}.bias"
                 if b_key in weight_map:
-                    writer.add_tensor(f"blk.{new_idx}.{gg_name}.bias", load_np(b_key, np.float32))
+                    writer.add_tensor(f"blk.{new_idx}.{gg_name}.bias", load_np(b_key, torch.float32))
 
             q_norm_key = f"{base}.self_attn.q_norm.weight"
             k_norm_key = f"{base}.self_attn.k_norm.weight"
             if q_norm_key in weight_map:
-                writer.add_tensor(f"blk.{new_idx}.attn_q_norm.weight", load_np(q_norm_key, np.float32))
+                writer.add_tensor(f"blk.{new_idx}.attn_q_norm.weight", load_np(q_norm_key, torch.float32))
             if k_norm_key in weight_map:
-                writer.add_tensor(f"blk.{new_idx}.attn_k_norm.weight", load_np(k_norm_key, np.float32))
+                writer.add_tensor(f"blk.{new_idx}.attn_k_norm.weight", load_np(k_norm_key, torch.float32))
 
-            writer.add_tensor(f"blk.{new_idx}.ffn_gate.weight", load_np(f"{base}.mlp.gate_proj.weight", np.float16))
-            writer.add_tensor(f"blk.{new_idx}.ffn_up.weight", load_np(f"{base}.mlp.up_proj.weight", np.float16))
-            writer.add_tensor(f"blk.{new_idx}.ffn_down.weight", load_np(f"{base}.mlp.down_proj.weight", np.float16))
+            writer.add_tensor(f"blk.{new_idx}.ffn_gate.weight", load_np(f"{base}.mlp.gate_proj.weight", torch.float16))
+            writer.add_tensor(f"blk.{new_idx}.ffn_up.weight", load_np(f"{base}.mlp.up_proj.weight", torch.float16))
+            writer.add_tensor(f"blk.{new_idx}.ffn_down.weight", load_np(f"{base}.mlp.down_proj.weight", torch.float16))
 
         if is_last:
-            writer.add_tensor("output_norm.weight", load_np("model.norm.weight", np.float32))
+            writer.add_tensor("output_norm.weight", load_np("model.norm.weight", torch.float32))
             if "lm_head.weight" in weight_map:
-                writer.add_tensor("output.weight", load_np("lm_head.weight", np.float16))
+                writer.add_tensor("output.weight", load_np("lm_head.weight", torch.float16))
             elif "model.embed_tokens.weight" in weight_map:
-                writer.add_tensor("output.weight", load_np("model.embed_tokens.weight", np.float16))
+                writer.add_tensor("output.weight", load_np("model.embed_tokens.weight", torch.float16))
         else:
             # Omit `output.weight` so llama.cpp ties output to token_embd with 0 extra VRAM.
             writer.add_tensor("output_norm.weight", np.ones((n_embd,), dtype=np.float32))
@@ -806,16 +638,16 @@ def ensure_vulkan_shard_gguf(
 
 @dataclass
 class VulkanLoadedShard:
-    """Loaded llama.cpp (Vulkan GPU, CPU RAM, or hybrid) shard."""
+    """Loaded llama.cpp Vulkan model shard implementing the `LoadedShard` surface."""
 
     model_dir: Path
     gguf_shard_path: Path
     layer_range: LayerRange
     is_first: bool
     is_last: bool
-    device: Any  # ComputeDevice(type="vulkan"|"llama-cpu"|"hybrid", index=...)
-    tensor_device: Any
-    dtype: Any
+    device: Any  # ComputeDevice(type="vulkan", index=...)
+    tensor_device: torch.device
+    dtype: torch.dtype
     n_embd: int
     n_vocab: int
     n_ctx: int
@@ -824,8 +656,6 @@ class VulkanLoadedShard:
     ctx_ptr: Any
     _llama_cpp: Any
     _ggml_base: Any
-    prefers_numpy: bool = True
-    gpu_layers_offloaded: int = -1
     _keepalive_refs: list[Any] = field(default_factory=list)
     _capture_state: dict[str, Any] = field(default_factory=dict)
     _closed: bool = False
@@ -852,17 +682,6 @@ class VulkanLoadedShard:
         self.close()
 
 
-def _resolve_hybrid_gpu_layers(n_local: int, vk_info: VulkanDeviceInfo) -> int:
-    """Choose GPU-offloaded layer count for `hybrid` (GPU + CPU + RAM) mode."""
-    env_layers = os.environ.get("LLMRUN_GPU_LAYERS")
-    if env_layers and (env_layers == "-1" or env_layers.isdigit()):
-        return int(env_layers)
-    if vk_info.is_discrete and not is_android_environment() and not is_mobile_gpu_name(vk_info.description):
-        return -1
-    # Unified-memory phones / iGPUs share RAM between GPU and CPU; splitting layers keeps GPU responsive without OOM.
-    return max(1, (n_local + 1) // 2)
-
-
 def load_vulkan_shard(
     model_dir: str | Path,
     layer_range: LayerRange,
@@ -870,8 +689,9 @@ def load_vulkan_shard(
     is_last: bool,
     device: Any,
 ) -> VulkanLoadedShard:
-    """Build/open the GGUF shard for `layer_range` and load on Vulkan GPU, llama-cpu, or hybrid."""
+    """Build/open the GGUF shard for `layer_range` and load it onto a Vulkan GPU."""
     llama_cpp, ggml_lib, ggml_base = _ensure_llama_and_ggml()
+    vk_info = get_vulkan_device(getattr(device, "index", None))
     gguf_shard_path = ensure_vulkan_shard_gguf(
         model_dir=model_dir,
         layer_range=layer_range,
@@ -880,123 +700,88 @@ def load_vulkan_shard(
     )
     meta = read_gguf_metadata(gguf_shard_path)
 
-    dev_type = getattr(device, "type", "vulkan")
-    vk_info: VulkanDeviceInfo | None = None
-    if dev_type in ("vulkan", "hybrid"):
-        try:
-            if llama_cpp.llama_supports_gpu_offload():
-                vk_info = get_vulkan_device(getattr(device, "index", None))
-        except Exception as exc:
-            if dev_type == "vulkan":
-                raise
-            logger.warning("Vulkan unavailable for hybrid mode (%s); using CPU + RAM.", exc)
-            vk_info = None
+    ggml_dev = ggml_lib.ggml_backend_dev_get(vk_info.ggml_dev_index)
+    if not ggml_dev:
+        raise RuntimeError(f"Failed to acquire ggml handle for {vk_info.name} ({vk_info.description}).")
+    dev_arr = (ctypes.c_void_p * 2)(ggml_dev, None)
 
-    if dev_type == "llama-cpu" or vk_info is None:
-        attempts: list[tuple[int, VulkanDeviceInfo | None]] = [(0, None)]
-    elif dev_type == "hybrid":
-        n_gpu = _resolve_hybrid_gpu_layers(layer_range.count, vk_info)
-        attempts = [(n_gpu, vk_info), (0, None)]
-    else:
-        attempts = [(-1, vk_info)]
+    mparams = llama_cpp.llama_model_default_params()
+    mparams.n_gpu_layers = -1
+    mparams.main_gpu = 0
+    mparams.split_mode = llama_cpp.LLAMA_SPLIT_MODE_NONE
+    dev_ptr_type = llama_cpp.llama_model_params._fields_[0][1]
+    mparams.devices = ctypes.cast(dev_arr, dev_ptr_type)
+
+    model_ptr = llama_cpp.llama_model_load_from_file(str(gguf_shard_path).encode("utf-8"), mparams)
+    if not model_ptr:
+        raise RuntimeError(
+            f"llama.cpp failed to load Vulkan shard GGUF: {gguf_shard_path}"
+        )
 
     env_ctx = int(os.environ.get("LLMRUN_VULKAN_N_CTX", str(_DEFAULT_N_CTX)))
     n_ctx = max(256, min(meta.context_length, env_ctx))
     n_batch = min(_DEFAULT_N_BATCH, n_ctx)
-    n_threads, n_threads_batch = _optimal_cpu_threads()
 
-    last_err: Exception | None = None
-    for n_gpu_layers, target_vk in attempts:
-        keepalive_refs: list[Any] = []
-        mparams = llama_cpp.llama_model_default_params()
-        mparams.n_gpu_layers = n_gpu_layers
-        mparams.split_mode = llama_cpp.LLAMA_SPLIT_MODE_NONE
-        mparams.main_gpu = 0
+    capture_state: dict[str, Any] = {
+        "target_name": f"l_out-{layer_range.count - 1}".encode("ascii"),
+        "act": None,
+        "abort": False,
+    }
+    keepalive_refs: list[Any] = [dev_arr]
 
-        if target_vk is not None and n_gpu_layers != 0:
-            ggml_dev = ggml_lib.ggml_backend_dev_get(target_vk.ggml_dev_index)
-            if not ggml_dev:
-                last_err = RuntimeError(
-                    f"Failed to acquire ggml handle for {target_vk.name} ({target_vk.description})."
-                )
-                continue
-            dev_arr = (ctypes.c_void_p * 2)(ggml_dev, None)
-            dev_ptr_type = llama_cpp.llama_model_params._fields_[0][1]
-            mparams.devices = ctypes.cast(dev_arr, dev_ptr_type)
-            keepalive_refs.append(dev_arr)
+    cparams = llama_cpp.llama_context_default_params()
+    cparams.n_ctx = n_ctx
+    cparams.n_batch = n_batch
+    cparams.n_ubatch = n_batch
 
-        model_ptr = llama_cpp.llama_model_load_from_file(str(gguf_shard_path).encode("utf-8"), mparams)
-        if not model_ptr:
-            last_err = RuntimeError(f"llama.cpp failed to load shard GGUF: {gguf_shard_path}")
-            continue
+    if not is_last:
+        cb_type = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_bool, ctypes.c_void_p)
+        target_name = capture_state["target_name"]
 
-        capture_state: dict[str, Any] = {
-            "target_name": f"l_out-{layer_range.count - 1}".encode("ascii"),
-            "act": None,
-            "abort": False,
-        }
+        def _cb_eval(tensor_ptr: Any, ask: bool, _ud: Any) -> bool:
+            name = ggml_base.ggml_get_name(tensor_ptr)
+            if ask:
+                return name == target_name
+            if name == target_name:
+                nbytes = int(ggml_base.ggml_nbytes(tensor_ptr))
+                buf = (ctypes.c_uint8 * nbytes)()
+                ggml_base.ggml_backend_tensor_get(tensor_ptr, buf, 0, nbytes)
+                capture_state["act"] = np.frombuffer(buf, dtype=np.float32).copy()
+                # Returning False skips trailing result_norm + lm_head on non-last shards.
+                return False
+            return True
 
-        cparams = llama_cpp.llama_context_default_params()
-        cparams.n_ctx = n_ctx
-        cparams.n_batch = n_batch
-        cparams.n_ubatch = n_batch
-        cparams.n_threads = n_threads
-        cparams.n_threads_batch = n_threads_batch
+        cb_ref = cb_type(_cb_eval)
+        cparams.cb_eval = cb_ref
+        keepalive_refs.append(cb_ref)
 
-        if not is_last:
-            cb_type = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_bool, ctypes.c_void_p)
-            target_name = capture_state["target_name"]
-
-            def _cb_eval(tensor_ptr: Any, ask: bool, _ud: Any) -> bool:
-                name = ggml_base.ggml_get_name(tensor_ptr)
-                if ask:
-                    return name == target_name
-                if name == target_name:
-                    nbytes = int(ggml_base.ggml_nbytes(tensor_ptr))
-                    buf = (ctypes.c_uint8 * nbytes)()
-                    ggml_base.ggml_backend_tensor_get(tensor_ptr, buf, 0, nbytes)
-                    capture_state["act"] = np.frombuffer(buf, dtype=np.float32).copy()
-                    # Returning False skips trailing result_norm + lm_head on non-last shards.
-                    return False
-                return True
-
-            cb_ref = cb_type(_cb_eval)
-            cparams.cb_eval = cb_ref
-            keepalive_refs.append(cb_ref)
-
-        ctx_ptr = llama_cpp.llama_init_from_model(model_ptr, cparams)
-        if not ctx_ptr:
-            llama_cpp.llama_model_free(model_ptr)
-            last_err = RuntimeError(
-                f"llama.cpp failed to create context (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers}) for {gguf_shard_path}"
-            )
-            continue
-
-        return VulkanLoadedShard(
-            model_dir=Path(model_dir),
-            gguf_shard_path=gguf_shard_path,
-            layer_range=layer_range,
-            is_first=is_first,
-            is_last=is_last,
-            device=device,
-            tensor_device="cpu",
-            dtype="float32",
-            n_embd=meta.hidden_size,
-            n_vocab=meta.vocab_size,
-            n_ctx=n_ctx,
-            n_batch=n_batch,
-            model_ptr=model_ptr,
-            ctx_ptr=ctx_ptr,
-            _llama_cpp=llama_cpp,
-            _ggml_base=ggml_base,
-            prefers_numpy=(torch is None or dev_type in ("llama-cpu", "hybrid", "vulkan")),
-            gpu_layers_offloaded=n_gpu_layers,
-            _keepalive_refs=keepalive_refs,
-            _capture_state=capture_state,
+    ctx_ptr = llama_cpp.llama_init_from_model(model_ptr, cparams)
+    if not ctx_ptr:
+        llama_cpp.llama_model_free(model_ptr)
+        raise RuntimeError(
+            f"llama.cpp failed to create Vulkan context (n_ctx={n_ctx}) for {gguf_shard_path}"
         )
 
-    assert last_err is not None
-    raise last_err
+    return VulkanLoadedShard(
+        model_dir=Path(model_dir),
+        gguf_shard_path=gguf_shard_path,
+        layer_range=layer_range,
+        is_first=is_first,
+        is_last=is_last,
+        device=device,
+        tensor_device=torch.device("cpu"),
+        dtype=torch.float32,
+        n_embd=meta.hidden_size,
+        n_vocab=meta.vocab_size,
+        n_ctx=n_ctx,
+        n_batch=n_batch,
+        model_ptr=model_ptr,
+        ctx_ptr=ctx_ptr,
+        _llama_cpp=llama_cpp,
+        _ggml_base=ggml_base,
+        _keepalive_refs=keepalive_refs,
+        _capture_state=capture_state,
+    )
 
 
 class VulkanShardEngine:
@@ -1019,15 +804,11 @@ class VulkanShardEngine:
                 self._llama.llama_memory_clear(mem, True)
                 self._active_session_id = None
 
-    def embed_tokens(self, input_ids: Any) -> Any:
-        """Pass integer token IDs directly through to `forward_shard` on the llama.cpp host."""
+    def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Pass integer token IDs directly through to `forward_shard` on the Vulkan host."""
         if not self.shard.is_first:
             raise RuntimeError("embed_tokens() can only be called on the first shard (host).")
-        if isinstance(input_ids, np.ndarray):
-            return np.asarray(input_ids, dtype=np.int64)
-        if torch is not None and isinstance(input_ids, torch.Tensor):
-            return input_ids.detach().to(device="cpu", dtype=torch.long)
-        return np.asarray(input_ids, dtype=np.int64)
+        return input_ids.detach().to(device="cpu", dtype=torch.long)
 
     def _populate_batch_meta(self, batch: Any, n_tok: int, pos_start: int, logits_mode: str) -> None:
         batch.n_tokens = n_tok
@@ -1065,36 +846,25 @@ class VulkanShardEngine:
 
     def forward_shard(
         self,
-        hidden_states: Any,
+        hidden_states: torch.Tensor,
         session_id: str,
         token_pos: int,
-    ) -> Any:
-        """Run all assigned layers on Vulkan GPU / llama.cpp CPU and return activations or logits."""
-        input_is_numpy = isinstance(hidden_states, np.ndarray)
+    ) -> torch.Tensor:
+        """Run all assigned layers on Vulkan GPU and return hidden activations or final logits."""
         with self._lock:
             if token_pos == 0 or session_id != self._active_session_id:
                 mem = self._llama.llama_get_memory(self.shard.ctx_ptr)
                 self._llama.llama_memory_clear(mem, True)
                 self._active_session_id = session_id
 
-            if isinstance(hidden_states, np.ndarray):
-                is_float = np.issubdtype(hidden_states.dtype, np.floating)
-                arr_raw = hidden_states
-            elif torch is not None and isinstance(hidden_states, torch.Tensor):
-                is_float = hidden_states.is_floating_point()
-                arr_raw = hidden_states.detach().to(device="cpu").numpy()
-            else:
-                arr_raw = np.asarray(hidden_states)
-                is_float = np.issubdtype(arr_raw.dtype, np.floating)
-
-            use_tokens = self.shard.is_first and not is_float
+            use_tokens = self.shard.is_first and not hidden_states.is_floating_point()
             if use_tokens:
-                ids_arr = np.asarray(arr_raw, dtype=np.int32)
+                ids_arr = hidden_states.detach().to(device="cpu", dtype=torch.int32).numpy()
                 if ids_arr.ndim == 1:
                     ids_arr = ids_arr[None, :]
                 batch_size, seq_len = ids_arr.shape
             else:
-                emb_arr = np.ascontiguousarray(arr_raw, dtype=np.float32)
+                emb_arr = hidden_states.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
                 if emb_arr.ndim == 2:
                     emb_arr = emb_arr[None, :]
                 batch_size, seq_len, _ = emb_arr.shape
@@ -1145,15 +915,11 @@ class VulkanShardEngine:
                 logits_ptr = self._llama.llama_get_logits_ith(self.shard.ctx_ptr, -1)
                 if not logits_ptr:
                     raise RuntimeError("llama_get_logits_ith returned NULL on last shard.")
-                logits_np = np.ctypeslib.as_array(logits_ptr, shape=(self.shard.n_vocab,)).copy()[None, :]
-                if input_is_numpy or torch is None:
-                    return logits_np
-                return torch.from_numpy(logits_np)
+                logits_np = np.ctypeslib.as_array(logits_ptr, shape=(self.shard.n_vocab,)).copy()
+                return torch.from_numpy(logits_np).unsqueeze(0)
 
-            full_act = np.concatenate(act_chunks, axis=0)[None, :, :]
-            if input_is_numpy or torch is None:
-                return full_act
-            return torch.from_numpy(full_act)
+            full_act = np.concatenate(act_chunks, axis=0)
+            return torch.from_numpy(full_act).unsqueeze(0)
 
     def close(self) -> None:
         with self._lock:
@@ -1215,9 +981,7 @@ class GGUFTokenizerWrapper:
             )
         ids = [int(buf[i]) for i in range(max(0, n))]
         if return_tensors == "pt":
-            if torch is not None:
-                return torch.tensor([ids], dtype=torch.long)
-            return np.array([ids], dtype=np.int64)
+            return torch.tensor([ids], dtype=torch.long)
         return ids
 
     def decode(self, token_ids: Any, skip_special_tokens: bool = True) -> str:

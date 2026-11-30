@@ -3,22 +3,11 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any
 
-try:
-    import torch
-    from transformers.cache_utils import DynamicCache
-except ImportError:
-    torch = None  # type: ignore[assignment]
-    DynamicCache = None  # type: ignore[assignment]
+import torch
+from transformers.cache_utils import DynamicCache
 
 from src.model.loader import LoadedShard
-
-
-def _no_grad_dec(fn):
-    if torch is not None:
-        return torch.inference_mode()(fn)
-    return fn
 
 
 class KVCacheStore:
@@ -73,8 +62,8 @@ class ShardEngine:
                 "position_embeddings" in fwd_params,
             )
 
-    @_no_grad_dec
-    def embed_tokens(self, input_ids: Any) -> Any:
+    @torch.inference_mode()
+    def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Embed token IDs on the host (`is_first=True`)."""
         if self._vulkan is not None:
             return self._vulkan.embed_tokens(input_ids)
@@ -83,13 +72,13 @@ class ShardEngine:
         ids = input_ids if input_ids.device == self.shard.device else input_ids.to(device=self.shard.device)
         return self.shard.embed_tokens(ids)
 
-    @_no_grad_dec
+    @torch.inference_mode()
     def forward_shard(
         self,
-        hidden_states: Any,
+        hidden_states: torch.Tensor,
         session_id: str,
         token_pos: int,
-    ) -> Any:
+    ) -> torch.Tensor:
         """Run all layers in this shard on `hidden_states`.
 
         If `is_last` is True, applies final norm and `lm_head` and returns logits

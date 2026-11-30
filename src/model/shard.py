@@ -35,18 +35,16 @@ class NodeMemoryInfo:
     fixed_layers: tuple[int, int] | None = None
 
 
-_GPU_DEVICE_TYPES = frozenset({"cuda", "vulkan", "hybrid"})
+_GPU_DEVICE_TYPES = frozenset({"cuda", "vulkan"})
 
 
 def gpu_tier_multiplier(device_type: str, device_name: str = "") -> float:
-    """Compute a relative throughput multiplier based on device type and GPU/mobile SoC model."""
+    """Compute a relative throughput multiplier based on device type and GPU model."""
+    if device_type not in _GPU_DEVICE_TYPES:
+        return 1.0
+
     upper = device_name.upper()
-    if device_type in ("vulkan", "hybrid"):
-        if any(
-            tag in upper
-            for tag in ("ADRENO", "MALI", "XCLIPSE", "IMMORTALIS", "POWERVR", "QUALCOMM", "ANDROID")
-        ):
-            return 0.45 if device_type == "hybrid" else 0.40
+    if device_type == "vulkan":
         if any(tag in upper for tag in ("RX 7900", "RADEON PRO W7", "RADEON VII")):
             return 2.2
         if any(tag in upper for tag in ("RX 7800", "RX 7700", "RX 6950", "RX 6900", "RX 6800")):
@@ -55,9 +53,6 @@ def gpu_tier_multiplier(device_type: str, device_name: str = "") -> float:
             return 1.15
         if any(tag in upper for tag in ("RADEON(TM) GRAPHICS", "VEGA", "RADEON GRAPHICS")) and "RX" not in upper:
             return 0.65
-        return 0.9 if device_type == "hybrid" else 1.0
-
-    if device_type != "cuda":
         return 1.0
 
     if any(tag in upper for tag in ("H100", "H200", "B100", "B200")):

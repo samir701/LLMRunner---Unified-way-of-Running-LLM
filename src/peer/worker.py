@@ -68,7 +68,6 @@ class ShardWorker:
                 shape=shape,
                 dtype=dtype,
                 device=decode_device,
-                as_numpy=bool(getattr(self.engine.shard, "prefers_numpy", False)),
             )
             out = self.engine.forward_shard(
                 hidden,

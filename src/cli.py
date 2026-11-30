@@ -107,10 +107,6 @@ def _print_host_connect_guide(console: Console, cfg: HostConfig) -> None:
             f"[bold]Local LAN peer:[/bold]  llmrun peer -n {sample_name} -m {cfg.model} "
             f"--connect tcp://{lan_ips[0]}:{cfg.listen_port}{token_flag} -d auto"
         )
-        lines.append(
-            f"[bold]Android Termux:[/bold]  python -m src.cli peer -n phone-1 -m {cfg.model} "
-            f"--connect tcp://{lan_ips[0]}:{cfg.listen_port}{token_flag} -d phone"
-        )
     if ts.get("ips"):
         lines.append(
             f"[bold]Tailscale TCP:[/bold]   llmrun peer -n {sample_name} -m {cfg.model} "
@@ -386,21 +382,11 @@ def status(
 
 @app.command()
 def devices() -> None:
-    """List local compute devices (CUDA, AMD/Android Vulkan, Hybrid Phone GPU+CPU+RAM, CPU)."""
-    try:
-        import torch
-    except ImportError:
-        torch = None  # type: ignore[assignment]
+    """List local compute devices (NVIDIA CUDA, AMD/Vulkan GPUs, and CPU)."""
+    import torch
 
-    from src.model.loader import ComputeDevice, resolve_device
-    from src.model.vulkan_backend import (
-        get_system_ram_bytes,
-        is_android_environment,
-        is_llama_cpp_available,
-        is_mobile_gpu_name,
-        list_vulkan_devices,
-        safe_mobile_memory_budget,
-    )
+    from src.model.loader import get_free_memory_bytes, resolve_device
+    from src.model.vulkan_backend import list_vulkan_devices
 
     console = Console()
     table = Table(title="Local Compute Devices")
@@ -409,7 +395,7 @@ def devices() -> None:
     table.add_column("Device Name")
     table.add_column("Free / Total")
 
-    if torch is not None and torch.cuda.is_available():
+    if torch.cuda.is_available():
         for i in range(torch.cuda.device_count()):
             free_b, total_b = torch.cuda.mem_get_info(i)
             table.add_row(
@@ -419,16 +405,10 @@ def devices() -> None:
                 f"{free_b / (1024**3):.2f} / {total_b / (1024**3):.2f} GiB",
             )
 
-    vk_devs = []
     try:
         vk_devs = list_vulkan_devices()
         for vk in vk_devs:
-            if is_mobile_gpu_name(vk.description) or is_android_environment():
-                kind = "Vulkan (Phone GPU)"
-            elif vk.is_discrete:
-                kind = "Vulkan (Discrete)"
-            else:
-                kind = "Vulkan (iGPU)"
+            kind = "Vulkan (Discrete)" if vk.is_discrete else "Vulkan (iGPU)"
             table.add_row(
                 f"vulkan:{vk.index}",
                 kind,
@@ -438,33 +418,12 @@ def devices() -> None:
     except Exception:
         pass
 
-    avail_ram, total_ram = get_system_ram_bytes()
-    safe_ram = safe_mobile_memory_budget(avail_ram)
-    ram_str = f"{safe_ram / (1024**3):.2f} / {total_ram / (1024**3):.2f} GiB"
-
-    if vk_devs:
-        table.add_row(
-            "hybrid / phone",
-            "GPU + CPU + RAM",
-            f"{vk_devs[0].description} + CPU",
-            ram_str,
-        )
-
-    if is_llama_cpp_available():
-        table.add_row(
-            "llama-cpu",
-            "CPU + RAM (GGUF)",
-            "Android/System CPU (llama.cpp)" if is_android_environment() else "CPU (llama.cpp)",
-            ram_str,
-        )
-
-    if torch is not None:
-        table.add_row("cpu", "PyTorch CPU RAM", "cpu", f"{safe_ram / (1024**3):.2f} GiB free")
+    cpu_free = get_free_memory_bytes(torch.device("cpu"))
+    table.add_row("cpu", "CPU RAM", "cpu", f"{cpu_free / (1024**3):.2f} GiB free")
 
     console.print(table)
     auto_dev = resolve_device("auto")
-    env_tag = " [Android/Termux]" if is_android_environment() else ""
-    console.print(f"[bold]Default (`auto`{env_tag}):[/bold] {auto_dev}")
+    console.print(f"[bold]Default (`auto`):[/bold] {auto_dev}")
 
 
 @app.command()
@@ -476,14 +435,11 @@ def doctor(
         help="Optional host.yaml to also probe configured outbound peers.",
     ),
 ) -> None:
-    """Inspect local GPUs (CUDA + Vulkan + Mobile/Hybrid CPU), Tailscale/Funnel, LAN IPs, and peers."""
-    try:
-        import torch
-    except ImportError:
-        torch = None  # type: ignore[assignment]
+    """Inspect local GPUs (CUDA + Vulkan), Tailscale/Funnel, LAN IPs, and peer readiness."""
+    import torch
 
     from src.model.loader import resolve_device
-    from src.model.vulkan_backend import is_android_environment, is_llama_cpp_available, list_vulkan_devices
+    from src.model.vulkan_backend import list_vulkan_devices
 
     console = Console()
     table = Table(title="Local LLM Runner Environment & Network Check")
@@ -491,14 +447,13 @@ def doctor(
     table.add_column("Status")
     table.add_column("Details")
 
-    plat_note = " | Android/Termux" if is_android_environment() else ""
-    table.add_row("Python", "[green]OK[/green]", f"{sys.version.split()[0]} ({sys.executable}){plat_note}")
+    table.add_row("Python", "[green]OK[/green]", f"{sys.version.split()[0]} ({sys.executable})")
 
-    cuda_ok = torch is not None and torch.cuda.is_available()
+    cuda_ok = torch.cuda.is_available()
     cuda_desc = (
         ", ".join(torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count()))
         if cuda_ok
-        else ("PyTorch not installed (mobile mode)" if torch is None else "Not available")
+        else "Not available"
     )
     table.add_row("NVIDIA CUDA", "[green]YES[/green]" if cuda_ok else "[dim]NO[/dim]", cuda_desc)
 
@@ -506,22 +461,15 @@ def doctor(
         vk_devs = list_vulkan_devices()
         if vk_devs:
             vk_desc = ", ".join(f"vulkan:{d.index} {d.description}" for d in vk_devs)
-            table.add_row("Vulkan GPU", "[green]YES[/green]", vk_desc)
+            table.add_row("AMD / Vulkan", "[green]YES[/green]", vk_desc)
         else:
-            table.add_row("Vulkan GPU", "[yellow]NONE[/yellow]", "llama_cpp loaded, 0 Vulkan devices")
+            table.add_row("AMD / Vulkan", "[yellow]NONE[/yellow]", "llama_cpp loaded, 0 Vulkan devices")
     except Exception:
-        hint = (
-            "Termux: ./scripts/setup_android_termux.sh"
-            if is_android_environment()
-            else "Optional: pip install llama-cpp-python gguf --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/vulkan"
+        table.add_row(
+            "AMD / Vulkan",
+            "[dim]NOT INSTALLED[/dim]",
+            "Optional: pip install llama-cpp-python gguf --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/vulkan",
         )
-        table.add_row("Vulkan GPU", "[dim]NOT INSTALLED[/dim]", hint)
-
-    table.add_row(
-        "CPU GGUF Engine",
-        "[green]YES[/green]" if is_llama_cpp_available() else "[dim]NO[/dim]",
-        "Multi-core CPU + RAM ready (zero PyTorch required)" if is_llama_cpp_available() else "Install llama-cpp-python",
-    )
 
     table.add_row("Default (`auto`)", "[cyan]AUTO[/cyan]", str(resolve_device("auto")))
 

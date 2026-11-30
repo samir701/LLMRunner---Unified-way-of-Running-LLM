@@ -81,15 +81,14 @@ class PeerConfig:
 
 def _validate_device_preference(raw: Any) -> str:
     device = str(raw or "auto").strip()
-    if device in ("auto", "cpu", "cuda", "vulkan", "llama-cpu", "hybrid", "phone"):
+    if device in ("auto", "cpu", "cuda", "vulkan"):
         return device
-    if device.startswith(("cuda:", "vulkan:", "hybrid:")):
+    if device.startswith(("cuda:", "vulkan:")):
         _, idx_str = device.split(":", 1)
         if idx_str.isdigit():
             return device
     raise ValueError(
-        f"Unsupported device '{device}'. Use 'auto', 'cpu', 'cuda[:idx]', "
-        "'vulkan[:idx]', 'llama-cpu', 'hybrid', or 'phone'."
+        f"Unsupported device '{device}'. Use 'auto', 'cpu', 'cuda[:idx]', or 'vulkan[:idx]'."
     )
 
 
