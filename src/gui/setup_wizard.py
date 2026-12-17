@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import importlib
 import json
 import os
@@ -14,6 +15,12 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
+_MIN_PYTHON = (3, 11)
+_PY_PROBE_CODE = (
+    "import sys; "
+    "print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}|{sys.executable}')"
+)
+_PY_LIST_PATH_RE = re.compile(r"([A-Za-z]:\\[^\r\n]+?\.exe)\s*$", re.IGNORECASE)
 _URL_RE = re.compile(r"https://[^\s\"'<>]+")
 _REQUIRED_PKGS = [
     "torch",
@@ -81,6 +88,234 @@ def _run_cmd_stream(
     return proc.wait(timeout=timeout)
 
 
+def _probe_python_cmd(cmd: list[str]) -> tuple[tuple[int, int, int], str] | None:
+    """Run a quick probe on `cmd` and return `((maj, min, mic), sys_executable)` if >= 3.11."""
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    env = os.environ.copy()
+    env["PYLAUNCHER_ALLOW_INSTALL"] = "0"
+    try:
+        out = subprocess.check_output(
+            [*cmd, "-c", _PY_PROBE_CODE],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            env=env,
+            creationflags=creationflags,
+        ).strip()
+    except Exception:
+        return None
+
+    line = out.splitlines()[-1] if out else ""
+    ver_str, sep, resolved = line.partition("|")
+    if not sep or not resolved:
+        return None
+    parts = ver_str.strip().split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        version = (int(parts[0]), int(parts[1]), int(parts[2]) if len(parts) > 2 else 0)
+    except ValueError:
+        return None
+    if version[:2] < _MIN_PYTHON:
+        return None
+    return version, resolved.strip()
+
+
+def _windows_registry_pythons() -> list[str]:
+    """Read PEP-514 Python installations from HKCU/HKLM Windows Registry."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    found: list[str] = []
+    subkeys = (r"Software\Python", r"Software\WOW6432Node\Python")
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for root_subkey in subkeys:
+            try:
+                root_key = winreg.OpenKey(hive, root_subkey)
+            except OSError:
+                continue
+            with root_key:
+                vendor_count = winreg.QueryInfoKey(root_key)[0]
+                for vi in range(vendor_count):
+                    vendor = winreg.EnumKey(root_key, vi)
+                    try:
+                        vendor_key = winreg.OpenKey(root_key, vendor)
+                    except OSError:
+                        continue
+                    with vendor_key:
+                        tag_count = winreg.QueryInfoKey(vendor_key)[0]
+                        for ti in range(tag_count):
+                            tag = winreg.EnumKey(vendor_key, ti)
+                            try:
+                                install_key = winreg.OpenKey(vendor_key, f"{tag}\\InstallPath")
+                            except OSError:
+                                continue
+                            with install_key:
+                                exe_val = ""
+                                for val_name in ("ExecutablePath", ""):
+                                    try:
+                                        val, _ = winreg.QueryValueEx(install_key, val_name)
+                                        if isinstance(val, str) and val.strip():
+                                            exe_val = val.strip()
+                                            break
+                                    except OSError:
+                                        continue
+                                if exe_val:
+                                    p = Path(exe_val)
+                                    found.append(str(p if p.suffix.lower() == ".exe" else p / "python.exe"))
+    return found
+
+
+def _windows_py_launcher_cmds() -> list[list[str]]:
+    """Discover Python executables and version selectors via Windows `py.exe`."""
+    if os.name != "nt":
+        return []
+    py_exe = shutil.which("py")
+    if not py_exe:
+        win_py = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "py.exe"
+        if win_py.is_file():
+            py_exe = str(win_py)
+    if not py_exe:
+        return []
+
+    cmds: list[list[str]] = []
+    creationflags = subprocess.CREATE_NO_WINDOW
+    env = os.environ.copy()
+    env["PYLAUNCHER_ALLOW_INSTALL"] = "0"
+    try:
+        out = subprocess.check_output(
+            [py_exe, "-0p"],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            env=env,
+            creationflags=creationflags,
+        )
+        for line in out.splitlines():
+            m = _PY_LIST_PATH_RE.search(line)
+            if m:
+                cmds.append([m.group(1)])
+    except Exception:
+        pass
+
+    for minor in range(15, 10, -1):
+        cmds.append([py_exe, f"-3.{minor}"])
+    cmds.append([py_exe, "-3"])
+    return cmds
+
+
+def _standard_python_candidates() -> tuple[list[str], list[str]]:
+    """Return `(standard_paths, windows_apps_paths)` outside PATH."""
+    direct: list[str] = []
+    winapps: list[str] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LocalAppData", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        user_prof = os.environ.get("UserProfile", "")
+        patterns = [
+            f"{local_app}\\Programs\\Python\\Python3*\\python.exe" if local_app else "",
+            f"{local_app}\\Python\\pythoncore-*\\python.exe" if local_app else "",
+            f"{local_app}\\Python\\bin\\python*.exe" if local_app else "",
+            "C:\\Python3*\\python.exe",
+            f"{prog_files}\\Python3*\\python.exe",
+            f"{prog_files_x86}\\Python3*\\python.exe",
+            f"{user_prof}\\miniconda3\\python.exe" if user_prof else "",
+            f"{user_prof}\\anaconda3\\python.exe" if user_prof else "",
+            f"{user_prof}\\mambaforge\\python.exe" if user_prof else "",
+        ]
+        for pat in patterns:
+            if pat:
+                direct.extend(sorted(glob.glob(pat), reverse=True))
+        if local_app:
+            winapps.extend(sorted(glob.glob(f"{local_app}\\Microsoft\\WindowsApps\\python3.1*.exe"), reverse=True))
+            winapps.extend([
+                f"{local_app}\\Microsoft\\WindowsApps\\python.exe",
+                f"{local_app}\\Microsoft\\WindowsApps\\python3.exe",
+            ])
+    else:
+        for pat in ("/usr/bin/python3*", "/usr/local/bin/python3*", "/opt/homebrew/bin/python3*"):
+            direct.extend(sorted(glob.glob(pat), reverse=True))
+        pyenv_py = Path.home() / ".pyenv" / "shims" / "python3"
+        if pyenv_py.exists():
+            direct.append(str(pyenv_py))
+    return direct, winapps
+
+
+def _find_system_python() -> tuple[str, str]:
+    """Find the best working Python 3.11+ interpreter across PATH, py launcher, Registry, and standard dirs."""
+    path_names = ["python", "python3", *(f"python3.{m}" for m in range(15, 10, -1))]
+    direct_candidates: list[str] = []
+    winapps_candidates: list[str] = []
+
+    if not getattr(sys, "frozen", False):
+        direct_candidates.append(sys.executable)
+
+    for name in path_names:
+        found = shutil.which(name)
+        if not found:
+            continue
+        if os.name == "nt" and "windowsapps" in found.lower():
+            winapps_candidates.append(found)
+        else:
+            direct_candidates.append(found)
+
+    direct_candidates.extend(_windows_registry_pythons())
+    std_direct, std_winapps = _standard_python_candidates()
+    direct_candidates.extend(std_direct)
+    winapps_candidates.extend(std_winapps)
+
+    cmds: list[list[str]] = []
+    seen_keys: set[tuple[str, ...]] = set()
+
+    def _add_cmd(cmd: list[str]) -> None:
+        if len(cmd) == 1 and not os.path.exists(cmd[0]):
+            return
+        key = tuple(os.path.normcase(p) if i == 0 else p for i, p in enumerate(cmd))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            cmds.append(cmd)
+
+    for exe in direct_candidates:
+        _add_cmd([exe])
+    for cmd in _windows_py_launcher_cmds():
+        _add_cmd(cmd)
+
+    matches: list[tuple[tuple[int, int, int], int, str]] = []
+    for cmd in cmds:
+        probed = _probe_python_cmd(cmd)
+        if probed:
+            ver, resolved = probed
+            non_winapps = 0 if (os.name == "nt" and "windowsapps" in resolved.lower()) else 1
+            matches.append((ver, non_winapps, resolved))
+
+    # Only probe Microsoft Store WindowsApps aliases if no standard Python 3.11+ was found.
+    if not matches:
+        seen_wa: set[str] = set()
+        for exe in winapps_candidates:
+            norm = os.path.normcase(exe)
+            if norm in seen_wa or not os.path.exists(exe):
+                continue
+            seen_wa.add(norm)
+            probed = _probe_python_cmd([exe])
+            if probed:
+                ver, resolved = probed
+                matches.append((ver, 0, resolved))
+
+    if not matches:
+        return "", ""
+
+    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_ver, _, best_exe = matches[0]
+    return best_exe, f"Python {best_ver[0]}.{best_ver[1]}.{best_ver[2]}"
+
+
 def check_python_status() -> dict[str, Any]:
     """Check Python runtime, frozen EXE bundle status, and local .venv presence."""
     frozen = bool(getattr(sys, "frozen", False))
@@ -88,32 +323,7 @@ def check_python_status() -> dict[str, Any]:
         Path(".venv/Scripts/python.exe") if os.name == "nt" else Path(".venv/bin/python")
     )
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-
-    sys_python = ""
-    sys_ver_str = ""
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    for candidate in ("python", "python3"):
-        exe = shutil.which(candidate)
-        if not exe:
-            continue
-        # Ignore Microsoft Store app execution alias stub if Python isn't actually installed.
-        if os.name == "nt" and "WindowsApps" in exe:
-            continue
-        try:
-            out = subprocess.check_output(
-                [exe, "--version"],
-                stdin=subprocess.DEVNULL,
-                text=True,
-                stderr=subprocess.STDOUT,
-                timeout=5,
-                creationflags=creationflags,
-            ).strip()
-            if out.startswith("Python 3."):
-                sys_python = exe
-                sys_ver_str = out
-                break
-        except Exception:
-            continue
+    sys_python, sys_ver_str = _find_system_python()
 
     return {
         "frozen": frozen,

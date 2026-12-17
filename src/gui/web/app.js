@@ -793,7 +793,7 @@ function renderSetupStatus(setup) {
   $("wizBadgePython").textContent = py.ok ? "Ready" : "Missing";
   $("wizPythonDetails").textContent = [
     `Bundled EXE Runtime : ${py.frozen ? `Yes (Python ${py.bundled_version})` : `Running from source (${py.bundled_version})`}`,
-    `System Python       : ${py.system_python ? `${py.system_python_version} (${py.system_python})` : "Not found in PATH"}`,
+    `System Python       : ${py.system_python ? `${py.system_python_version} (${py.system_python})` : "Not found (Python 3.11+ required)"}`,
     `Local .venv         : ${py.venv_exists ? `Found (${py.venv_python})` : "Not created yet"}`,
   ].join("\n");
 
