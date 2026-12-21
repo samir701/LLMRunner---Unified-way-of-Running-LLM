@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
+from pathlib import Path
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from src.common.config import HostConfig, PeerTarget
 from src.common.messages import (
@@ -18,6 +20,8 @@ from src.common.messages import (
     error_msg,
     hello_msg,
     ping_msg,
+    shard_chunk_msg,
+    shard_meta_msg,
     stop_msg,
 )
 from src.common.transport import (
@@ -464,6 +468,7 @@ class Coordinator:
                     next_address=next_addr,
                     next_port=next_port,
                     relay_via_host=self.use_relay,
+                    model_filename=Path(self.config.model).name,
                 )
             )
 
@@ -478,19 +483,24 @@ class Coordinator:
             device_pref=self.config.device,
         )
 
-        # Wait for READY from every peer.
+        # Wait for READY from every peer (serving SHARD_REQUEST for LAN/outbound peers).
         for peer in self.peers:
             if on_status:
                 on_status(f"Waiting for '{peer.target.name}' to load layers {peer.layer_range}...")
             peer.conn.settimeout(300.0)
-            reply = peer.conn.recv_message()
-            if reply.msg_type == MessageType.ERROR:
-                detail = reply.header.get("detail", "unknown error")
-                raise RuntimeError(f"Peer '{peer.target.name}' failed loading shard: {detail}")
-            if reply.msg_type != MessageType.READY:
-                raise RuntimeError(
-                    f"Peer '{peer.target.name}' sent {reply.msg_type.value} instead of READY."
-                )
+            while True:
+                reply = peer.conn.recv_message()
+                if reply.msg_type == MessageType.SHARD_REQUEST:
+                    self._handle_shard_request(peer, on_status=on_status)
+                    continue
+                if reply.msg_type == MessageType.ERROR:
+                    detail = reply.header.get("detail", "unknown error")
+                    raise RuntimeError(f"Peer '{peer.target.name}' failed loading shard: {detail}")
+                if reply.msg_type != MessageType.READY:
+                    raise RuntimeError(
+                        f"Peer '{peer.target.name}' sent {reply.msg_type.value} instead of READY."
+                    )
+                break
             peer.conn.settimeout(120.0)
             logger.info("Peer '%s' READY with layers %s", peer.target.name, peer.layer_range)
 
@@ -500,6 +510,90 @@ class Coordinator:
         self.start_heartbeat()
         if on_status:
             on_status("Pipeline READY")
+
+    def _handle_shard_request(
+        self,
+        peer: ConnectedPeer,
+        on_status: Callable[[str], None] | None = None,
+    ) -> None:
+        """Slice and stream the assigned GGUF shard to an outbound/LAN peer."""
+        if peer.target.mode != "outbound":
+            peer.conn.send_message(
+                error_msg(
+                    self.host_name,
+                    "Host shard streaming is enabled for LAN peers only. "
+                    "Internet/WAN peers should fetch models from the cloud repository.",
+                )
+            )
+            return
+
+        if peer.layer_range is None:
+            peer.conn.send_message(error_msg(self.host_name, "No layer range assigned."))
+            return
+
+        if on_status:
+            on_status(f"Preparing layers {peer.layer_range} for '{peer.target.name}'...")
+
+        try:
+            from src.model.vulkan_backend import ensure_vulkan_shard_gguf
+
+            shard_path = ensure_vulkan_shard_gguf(
+                model_dir=self.config.model,
+                layer_range=peer.layer_range,
+                is_first=False,
+                is_last=peer.is_last,
+            )
+            size_bytes = shard_path.stat().st_size
+            digest = hashlib.sha256()
+            chunk_size = 4 * 1024 * 1024
+            with shard_path.open("rb") as fh:
+                while True:
+                    block = fh.read(chunk_size)
+                    if not block:
+                        break
+                    digest.update(block)
+            sha256_hex = digest.hexdigest().lower()
+
+            peer.conn.send_message(
+                shard_meta_msg(
+                    filename=shard_path.name,
+                    fmt="gguf",
+                    size_bytes=size_bytes,
+                    sha256=sha256_hex,
+                    layer_start=peer.layer_range.start,
+                    layer_end=peer.layer_range.end,
+                    is_last=peer.is_last,
+                    total_layers=self.total_layers,
+                )
+            )
+
+            sent = 0
+            seq = 0
+            with shard_path.open("rb") as fh:
+                while True:
+                    data = fh.read(chunk_size)
+                    if not data:
+                        break
+                    eof = (sent + len(data)) >= size_bytes
+                    peer.conn.send_message(shard_chunk_msg(seq=seq, offset=sent, payload=data, eof=eof))
+                    sent += len(data)
+                    seq += 1
+                    if on_status and size_bytes > 0:
+                        pct = min(100, int(sent * 100 / size_bytes))
+                        on_status(f"Sending layers {peer.layer_range} to '{peer.target.name}'... {pct}%")
+
+            logger.info(
+                "Streamed shard %s (%d bytes) to LAN peer '%s'",
+                shard_path.name,
+                sent,
+                peer.target.name,
+            )
+        except Exception as exc:
+            logger.exception("Failed streaming shard to peer '%s'", peer.target.name)
+            try:
+                peer.conn.send_message(error_msg(self.host_name, f"Shard transfer failed: {exc}"))
+            except Exception:
+                pass
 
     def measure_rtts(self, samples: int = 3) -> None:
         """Measure baseline PING/PONG round-trip latency (ms) to each peer."""

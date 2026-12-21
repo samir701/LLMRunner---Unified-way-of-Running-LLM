@@ -1,5 +1,11 @@
 // Frontend controller for Local LLM Runner V2 Desktop App (pywebview bridge)
 
+const DEFAULT_SYSTEM_PROMPT =
+  "You are a helpful, direct, and realistic AI assistant. " +
+  "Answer accurately and match the length of your reply to the question: " +
+  "for simple or factual questions, answer in 1-2 clear sentences without filler; " +
+  "only write longer explanations when the user asks for detail.";
+
 let state = {
   mode: "host",
   hostPeers: [],
@@ -163,7 +169,7 @@ function applyHostConfig(cfg) {
   $("genTopK").value = g.top_k ?? 40;
   $("genRepPen").value = g.repetition_penalty ?? 1.1;
   $("genHistory").value = g.history_turns ?? 6;
-  $("genSystemPrompt").value = g.system_prompt ?? "";
+  $("genSystemPrompt").value = (g.system_prompt || "").trim() || DEFAULT_SYSTEM_PROMPT;
 }
 
 function collectHostConfig() {
@@ -223,6 +229,16 @@ function setPeerConnMode(mode) {
   $("peerConnLanBtn").classList.toggle("active", mode === "lan");
   $("peerWanFields").classList.toggle("hidden", mode !== "wan");
   $("peerLanFields").classList.toggle("hidden", mode === "wan");
+  if ($("peerHybridHint")) {
+    $("peerHybridHint").textContent = mode === "lan"
+      ? "LAN mode: No download needed — Host sends your layers automatically."
+      : "WAN mode: Auto-downloads from cloud if not cached yet.";
+  }
+  if ($("peerModelCardTitle")) {
+    $("peerModelCardTitle").textContent = mode === "lan"
+      ? "Choose Model (Optional)"
+      : "Choose Model";
+  }
 }
 
 $("peerConnWanBtn").addEventListener("click", () => setPeerConnMode("wan"));
@@ -369,6 +385,10 @@ window.__onBackendEvent = function ({ event, data }) {
       appendLog($("wizConsole"), `Download error: ${data.error}`);
       showToast(`Download failed: ${data.error}`, "error");
     }
+  } else if (event === "cloud_state") {
+    renderCloudState(data);
+  } else if (event === "cloud_progress") {
+    updateCloudProgress(data);
   }
 };
 
@@ -729,6 +749,22 @@ function setupBindings() {
     }
   };
 
+  // Inline Cloud Model Refresh & Loading Overlay Cancel
+  ["hostRefreshModelsBtn", "peerRefreshModelsBtn"].forEach((id) => {
+    $(id)?.addEventListener("click", async () => {
+      const res = await window.pywebview.api.refresh_cloud_manifest();
+      if (res?.cloud) renderCloudState(res.cloud);
+      if (res?.ok) showToast("Model list refreshed", "success");
+      else showToast(res?.error || "Unable to reach model catalogue", "error");
+    });
+  });
+  $("modelLoadCancelBtn")?.addEventListener("click", async () => {
+    if (pendingCloudLoad?.modelId) {
+      await window.pywebview.api.cancel_cloud_download(pendingCloudLoad.modelId);
+    }
+    hideModelLoader();
+  });
+
   $("wizDownloadModelBtn").onclick = async () => {
     try {
       await window.pywebview.api.download_model($("wizModelRepo").value, "host");
@@ -862,6 +898,184 @@ function renderSetupStatus(setup) {
   }
 }
 
+function _escHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function _fmtBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n <= 0) return "Unknown";
+  if (n >= 1024 ** 3) return `${(n / (1024 ** 3)).toFixed(2)} GiB`;
+  if (n >= 1024 ** 2) return `${(n / (1024 ** 2)).toFixed(1)} MiB`;
+  return `${(n / 1024).toFixed(0)} KiB`;
+}
+
+function _fmtSpeed(bps) {
+  const n = Number(bps || 0);
+  if (n <= 0) return "";
+  return `${(n / (1024 ** 2)).toFixed(1)} MiB/s`;
+}
+
+const LOADER_CAPTIONS = [
+  "Waking up the neural layers...",
+  "Warming up attention heads...",
+  "Arranging transformer blocks...",
+  "Tuning tensor pipelines...",
+  "Almost ready for your first prompt...",
+  "Verifying model integrity...",
+];
+let pendingCloudLoad = null; // { modelId, modelName, role }
+let loaderCaptionTimer = null;
+let loaderCaptionIdx = 0;
+
+function showModelLoader(modelId, modelName, role) {
+  pendingCloudLoad = { modelId, modelName, role };
+  loaderCaptionIdx = 0;
+  $("modelLoadingOverlay")?.classList.remove("hidden");
+  if ($("modelLoadTitle")) $("modelLoadTitle").textContent = `Loading ${modelName}`;
+  if ($("modelLoadCaption")) $("modelLoadCaption").textContent = LOADER_CAPTIONS[0];
+  if ($("modelLoadFill")) $("modelLoadFill").style.width = "6%";
+  if ($("modelLoadPct")) $("modelLoadPct").textContent = "0%";
+  if ($("modelLoadMeta")) $("modelLoadMeta").textContent = "Preparing...";
+  clearInterval(loaderCaptionTimer);
+  loaderCaptionTimer = setInterval(() => {
+    loaderCaptionIdx = (loaderCaptionIdx + 1) % LOADER_CAPTIONS.length;
+    if ($("modelLoadCaption")) {
+      $("modelLoadCaption").textContent = LOADER_CAPTIONS[loaderCaptionIdx];
+    }
+  }, 2400);
+}
+
+function hideModelLoader() {
+  clearInterval(loaderCaptionTimer);
+  loaderCaptionTimer = null;
+  pendingCloudLoad = null;
+  $("modelLoadingOverlay")?.classList.add("hidden");
+}
+
+function updateCloudProgress(prog) {
+  if (!prog || !prog.model_id) return;
+  if (!pendingCloudLoad || pendingCloudLoad.modelId !== prog.model_id) return;
+  const pct = Math.max(4, Math.min(100, Number(prog.percent || 0)));
+  if ($("modelLoadFill")) $("modelLoadFill").style.width = `${pct}%`;
+  if ($("modelLoadPct")) $("modelLoadPct").textContent = `${Number(prog.percent || 0).toFixed(0)}%`;
+  if (prog.status === "verifying") {
+    if ($("modelLoadCaption")) $("modelLoadCaption").textContent = "Double-checking model integrity...";
+    if ($("modelLoadMeta")) $("modelLoadMeta").textContent = "Verifying SHA-256...";
+  } else if (prog.status === "downloading") {
+    const spd = _fmtSpeed(prog.speed_bps);
+    if ($("modelLoadMeta")) {
+      $("modelLoadMeta").textContent = spd ? `${spd}` : "Connecting...";
+    }
+  } else if (prog.status === "downloaded") {
+    if ($("modelLoadFill")) $("modelLoadFill").style.width = "100%";
+    if ($("modelLoadPct")) $("modelLoadPct").textContent = "100%";
+    if ($("modelLoadCaption")) $("modelLoadCaption").textContent = "Ready to roll!";
+    const finished = { ...pendingCloudLoad };
+    setTimeout(async () => {
+      const res = await window.pywebview.api.load_cloud_model(finished.modelId, finished.role);
+      if (res?.ok) {
+        if (finished.role === "peer") $("peerModel").value = res.path;
+        else $("hostModel").value = res.path;
+        updateHostQuickConnect();
+        showToast(`${finished.modelName} is ready!`, "success");
+      }
+      hideModelLoader();
+    }, 350);
+  } else if (prog.status === "error") {
+    hideModelLoader();
+    showToast(prog.error || "Could not load model", "error");
+  } else if (prog.status === "cancelled") {
+    hideModelLoader();
+    showToast("Model loading cancelled", "info");
+  }
+}
+
+function _renderInlinePicker(containerId, models, role) {
+  const el = $(containerId);
+  if (!el) return;
+  if (!models || models.length === 0) {
+    el.innerHTML = `<div class="inline-model-empty">No models available yet. Click <strong>Refresh</strong>.</div>`;
+    return;
+  }
+  const currentPath = role === "peer" ? ($("peerModel")?.value || "") : ($("hostModel")?.value || "");
+  el.innerHTML = models.map((m) => {
+    const id = _escHtml(m.id);
+    const isSelected = (m.loaded_roles && m.loaded_roles.includes(role)) || (m.local_path && currentPath === m.local_path);
+    const isActive = m.state === "Downloading" || m.state === "Verifying";
+    const statusText = isActive ? "Loading..." : isSelected ? "Selected" : m.downloaded ? "Ready" : m.category;
+    const statusCls = isActive ? "active" : (m.downloaded || isSelected) ? "ready" : "";
+    const meta = [m.quantization, _fmtBytes(m.size_bytes)].filter(Boolean).join(" • ");
+    const delBtn = (m.downloaded && (!m.loaded_roles || m.loaded_roles.length === 0))
+      ? `<button class="inline-del-btn" data-inline-del="${id}" title="Remove local copy">×</button>`
+      : "";
+    return `
+      <div class="inline-model-item ${isSelected ? "selected" : ""}" data-inline-model="${id}" data-name="${_escHtml(m.name)}" data-downloaded="${m.downloaded ? "1" : "0"}" role="button" tabindex="0">
+        <div class="inline-model-main">
+          <div class="inline-model-name">${_escHtml(m.name)}</div>
+          <div class="inline-model-meta">${_escHtml(meta)}</div>
+        </div>
+        <div class="inline-model-right">
+          <span class="inline-status-pill ${statusCls}">${_escHtml(statusText)}</span>
+          ${delBtn}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  el.querySelectorAll("[data-inline-del]").forEach((btn) => {
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      const modelId = btn.dataset.inlineDel;
+      const res = await window.pywebview.api.delete_cloud_model(modelId);
+      if (res?.ok) showToast("Removed local cached model", "info");
+      else showToast(res?.error || "Could not remove model", "error");
+    };
+  });
+
+  el.querySelectorAll("[data-inline-model]").forEach((card) => {
+    card.onclick = async () => {
+      const modelId = card.dataset.inlineModel;
+      const modelName = card.dataset.name;
+      const downloaded = card.dataset.downloaded === "1";
+      if (downloaded) {
+        const res = await window.pywebview.api.load_cloud_model(modelId, role);
+        if (res?.ok) {
+          if (role === "peer") $("peerModel").value = res.path;
+          else $("hostModel").value = res.path;
+          updateHostQuickConnect();
+          showToast(`${modelName} selected for ${role.toUpperCase()}`, "success");
+        } else {
+          showToast(res?.error || "Could not select model", "error");
+        }
+        return;
+      }
+      showModelLoader(modelId, modelName, role);
+      const res = await window.pywebview.api.download_cloud_model(modelId);
+      if (!res?.ok) {
+        hideModelLoader();
+        showToast(res?.error || "Could not start loading model", "error");
+      }
+    };
+  });
+}
+
+function renderCloudState(cloud) {
+  if (!cloud) return;
+  const models = cloud.models || [];
+  _renderInlinePicker("hostCloudPicker", models, "host");
+  _renderInlinePicker("peerCloudPicker", models, "peer");
+
+  const storage = cloud.storage || {};
+  const hint = storage.free_bytes ? `Free space: ${_fmtBytes(storage.free_bytes)}` : "";
+  if ($("hostStorageHint")) $("hostStorageHint").textContent = hint;
+  if ($("peerStorageHint")) $("peerStorageHint").textContent = hint;
+}
+
 window.addEventListener("pywebviewready", async () => {
   setupBindings();
   try {
@@ -890,6 +1104,17 @@ window.addEventListener("pywebviewready", async () => {
       if (!init.setup.setup_complete) {
         $("setupWizard").classList.remove("hidden");
       }
+    }
+    if (window.pywebview.api.get_cloud_state) {
+      window.pywebview.api.get_cloud_state().then(async (res) => {
+        if (res?.cloud) {
+          renderCloudState(res.cloud);
+          if (res.cloud.manifest_configured && res.cloud.manifest_source !== "live") {
+            const refreshed = await window.pywebview.api.refresh_cloud_manifest();
+            if (refreshed?.cloud) renderCloudState(refreshed.cloud);
+          }
+        }
+      }).catch(() => {});
     }
   } catch (e) {
     showToast(`Failed loading initial state: ${e}`, "error");

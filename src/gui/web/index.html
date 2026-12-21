@@ -187,35 +187,43 @@
     <aside class="sidebar">
       <div class="card">
         <div class="card-header">
-          <span>Configuration</span>
-          <div class="btn-group">
-            <button class="btn-xs" id="hostBrowseYamlBtn">Browse</button>
-            <button class="btn-xs" id="hostLoadYamlBtn">Load</button>
-            <button class="btn-xs btn-accent" id="hostSaveYamlBtn">Save</button>
-          </div>
+          <span>Choose Model</span>
+          <button class="btn-xs" id="hostRefreshModelsBtn" title="Refresh available models">Refresh</button>
         </div>
-        <label class="field">
-          <span>Host YAML Path</span>
-          <input type="text" id="hostCfgPath" value="config/host.yaml" />
-        </label>
+        <div class="inline-model-list" id="hostCloudPicker">
+          <div class="inline-model-empty">Loading models...</div>
+        </div>
+        <div class="inline-storage-hint" id="hostStorageHint"></div>
+        <details class="mini-accordion">
+          <summary>Use local file or custom model</summary>
+          <div class="mini-accordion-body">
+            <div class="input-row">
+              <input type="text" id="hostModel" placeholder="models/Qwen2.5-0.5B-Instruct" />
+              <button class="btn-xs" id="hostBrowseModelBtn" title="Choose HF Folder">...</button>
+              <button class="btn-xs" id="hostBrowseGgufBtn" title="Choose .gguf File">.gguf</button>
+            </div>
+            <button class="btn-xs btn-accent" id="hostDownloadBtn" style="margin-top:6px;">+ Download from HF</button>
+          </div>
+        </details>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <span>Model &amp; Network</span>
-          <button class="btn-xs btn-accent" id="hostDownloadBtn">+ Download HF</button>
+          <span>Peers &amp; Security</span>
+          <button class="btn-xs btn-accent" id="openAddPeerBtn">+ Add Peer</button>
         </div>
         <label class="field">
-          <span>Model Folder or .gguf</span>
-          <div class="input-row">
-            <input type="text" id="hostModel" placeholder="models/Qwen2.5-0.5B-Instruct" />
-            <button class="btn-xs" id="hostBrowseModelBtn" title="Choose HF Folder">...</button>
-            <button class="btn-xs" id="hostBrowseGgufBtn" title="Choose .gguf File">.gguf</button>
-          </div>
+          <span>Auth Token</span>
+          <input type="text" id="hostAuthToken" placeholder="shared secret (must match peer)" />
         </label>
-        <div class="grid-2">
+        <div class="peer-list" id="hostPeersList"></div>
+      </div>
+
+      <details class="advanced-panel">
+        <summary>Advanced Settings</summary>
+        <div class="advanced-body">
           <label class="field">
-            <span>Host Compute Device</span>
+            <span>Host Device</span>
             <select id="hostDevice">
               <option value="auto">auto (CUDA / Vulkan / CPU)</option>
               <option value="vulkan">vulkan (AMD/GPU)</option>
@@ -223,23 +231,21 @@
               <option value="cpu">cpu</option>
             </select>
           </label>
+          <div class="muted" id="hostHwInfo" style="font-size:11.5px; margin:-2px 0 8px;">Detecting host GPU...</div>
           <label class="field">
-            <span>Dynamic Inbound</span>
+            <span>Dynamic Inbound Slots</span>
             <input type="number" min="0" id="hostExtraPeers" value="0" title="Accept N dynamic authenticated peers without pre-naming" />
           </label>
-        </div>
-        <div class="muted" id="hostHwInfo" style="font-size:11.5px; margin:-4px 0 8px;">Detecting host GPU...</div>
-        <div class="grid-2">
-          <label class="field">
-            <span>Listen Port</span>
-            <input type="number" id="hostListenPort" value="5000" />
-          </label>
-          <label class="field">
-            <span>Wait Timeout (s)</span>
-            <input type="number" id="hostWaitTimeout" value="300" />
-          </label>
-        </div>
-        <div class="grid-2">
+          <div class="grid-2">
+            <label class="field">
+              <span>Host Port (default 5000)</span>
+              <input type="number" id="hostListenPort" value="5000" title="Only change if another app is already using port 5000." />
+            </label>
+            <label class="field">
+              <span>Wait Timeout (s)</span>
+              <input type="number" id="hostWaitTimeout" value="300" />
+            </label>
+          </div>
           <label class="field">
             <span>Routing</span>
             <select id="hostRouting">
@@ -248,56 +254,50 @@
               <option value="host_relay">host_relay (WAN)</option>
             </select>
           </label>
-          <label class="field">
-            <span>Auth Token</span>
-            <input type="text" id="hostAuthToken" placeholder="shared secret" />
-          </label>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-header">
-          <span>Pipeline Peers</span>
-          <button class="btn-xs btn-accent" id="openAddPeerBtn">+ Add Peer</button>
-        </div>
-        <div class="peer-list" id="hostPeersList"></div>
-      </div>
+          <div class="adv-divider">Config File</div>
+          <label class="field">
+            <div class="input-row">
+              <input type="text" id="hostCfgPath" value="config/host.yaml" />
+              <button class="btn-xs" id="hostBrowseYamlBtn">...</button>
+              <button class="btn-xs" id="hostLoadYamlBtn">Load</button>
+              <button class="btn-xs btn-accent" id="hostSaveYamlBtn">Save</button>
+            </div>
+          </label>
 
-      <div class="card">
-        <div class="card-header">
-          <span>Generation Tuning</span>
+          <div class="adv-divider">Generation Tuning</div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Max Tokens</span>
+              <input type="number" id="genMaxTokens" value="512" />
+            </label>
+            <label class="field">
+              <span>Temperature</span>
+              <input type="number" step="0.05" id="genTemp" value="0.5" />
+            </label>
+            <label class="field">
+              <span>Top-P</span>
+              <input type="number" step="0.05" id="genTopP" value="0.9" />
+            </label>
+            <label class="field">
+              <span>Top-K</span>
+              <input type="number" id="genTopK" value="40" />
+            </label>
+            <label class="field">
+              <span>Rep. Penalty</span>
+              <input type="number" step="0.05" id="genRepPen" value="1.1" />
+            </label>
+            <label class="field">
+              <span>History Turns</span>
+              <input type="number" id="genHistory" value="6" />
+            </label>
+          </div>
+          <label class="field">
+            <span>System Prompt</span>
+            <textarea id="genSystemPrompt" rows="3" placeholder="You are a helpful, direct, and realistic AI assistant.">You are a helpful, direct, and realistic AI assistant. Answer accurately and match the length of your reply to the question: for simple or factual questions, answer in 1-2 clear sentences without filler; only write longer explanations when the user asks for detail.</textarea>
+          </label>
         </div>
-        <div class="grid-2">
-          <label class="field">
-            <span>Max Tokens</span>
-            <input type="number" id="genMaxTokens" value="512" />
-          </label>
-          <label class="field">
-            <span>Temperature</span>
-            <input type="number" step="0.05" id="genTemp" value="0.5" />
-          </label>
-          <label class="field">
-            <span>Top-P</span>
-            <input type="number" step="0.05" id="genTopP" value="0.9" />
-          </label>
-          <label class="field">
-            <span>Top-K</span>
-            <input type="number" id="genTopK" value="40" />
-          </label>
-          <label class="field">
-            <span>Rep. Penalty</span>
-            <input type="number" step="0.05" id="genRepPen" value="1.1" />
-          </label>
-          <label class="field">
-            <span>History Turns</span>
-            <input type="number" id="genHistory" value="6" />
-          </label>
-        </div>
-        <label class="field">
-          <span>System Prompt</span>
-          <textarea id="genSystemPrompt" rows="3"></textarea>
-        </label>
-      </div>
+      </details>
     </aside>
 
     <section class="workspace">
@@ -385,77 +385,49 @@
     <aside class="sidebar">
       <div class="card">
         <div class="card-header">
-          <span>Peer Configuration</span>
-          <div class="btn-group">
-            <button class="btn-xs" id="peerBrowseYamlBtn">Browse</button>
-            <button class="btn-xs" id="peerLoadYamlBtn">Load</button>
-            <button class="btn-xs btn-accent" id="peerSaveYamlBtn">Save</button>
-          </div>
+          <span id="peerModelCardTitle">Choose Model</span>
+          <button class="btn-xs" id="peerRefreshModelsBtn" title="Refresh available models">Refresh</button>
         </div>
-        <label class="field">
-          <span>Peer YAML Path</span>
-          <input type="text" id="peerCfgPath" value="config/peer.yaml" />
-        </label>
+        <div class="inline-model-list" id="peerCloudPicker">
+          <div class="inline-model-empty">Loading models...</div>
+        </div>
+        <div class="inline-storage-hint" id="peerStorageHint"></div>
+        <details class="mini-accordion">
+          <summary>Use local file or custom model</summary>
+          <div class="mini-accordion-body">
+            <div class="input-row">
+              <input type="text" id="peerModel" placeholder="models/Qwen2.5-0.5B-Instruct" />
+              <button class="btn-xs" id="peerBrowseModelBtn" title="Choose HF Folder">...</button>
+              <button class="btn-xs" id="peerBrowseGgufBtn" title="Choose .gguf File">.gguf</button>
+            </div>
+            <button class="btn-xs btn-accent" id="peerDownloadBtn" style="margin-top:6px;">+ Download from HF</button>
+          </div>
+        </details>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <span>Identity &amp; Model</span>
-          <button class="btn-xs btn-accent" id="peerDownloadBtn">+ Download HF</button>
+          <span>Connect to Host</span>
         </div>
-        <label class="field">
-          <span>Peer Name</span>
-          <input type="text" id="peerName" value="peer-1" />
-        </label>
-        <label class="field">
-          <span>Model Folder or .gguf</span>
-          <div class="input-row">
-            <input type="text" id="peerModel" placeholder="models/Qwen2.5-0.5B-Instruct" />
-            <button class="btn-xs" id="peerBrowseModelBtn" title="Choose HF Folder">...</button>
-            <button class="btn-xs" id="peerBrowseGgufBtn" title="Choose .gguf File">.gguf</button>
-          </div>
-        </label>
         <div class="grid-2">
           <label class="field">
-            <span>Compute Device</span>
-            <select id="peerDevice">
-              <option value="auto">auto (CUDA / Vulkan / CPU)</option>
-              <option value="vulkan">vulkan (AMD/GPU)</option>
-              <option value="cuda">cuda (NVIDIA GPU)</option>
-              <option value="cpu">cpu</option>
-            </select>
+            <span>Peer Name</span>
+            <input type="text" id="peerName" value="peer-1" />
           </label>
           <label class="field">
             <span>Auth Token</span>
             <input type="text" id="peerAuthToken" placeholder="shared secret" />
           </label>
         </div>
-        <div class="grid-2">
-          <label class="field">
-            <span>Fixed Start (opt)</span>
-            <input type="number" id="peerLayerStart" placeholder="auto" />
-          </label>
-          <label class="field">
-            <span>Fixed End (opt)</span>
-            <input type="number" id="peerLayerEnd" placeholder="auto" />
-          </label>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <span>Connection Mode</span>
-        </div>
         <div class="segmented-small">
-          <button class="seg-btn active" data-conn="wan" id="peerConnWanBtn">Global / WAN Connect</button>
-          <button class="seg-btn" data-conn="lan" id="peerConnLanBtn">LAN Listen</button>
+          <button class="seg-btn active" data-conn="wan" id="peerConnWanBtn">Global / WAN</button>
+          <button class="seg-btn" data-conn="lan" id="peerConnLanBtn">Same Wi-Fi / LAN</button>
+        </div>
+        <div class="muted" id="peerHybridHint" style="font-size:11.5px; margin:-2px 0 8px; padding:6px 8px; border-radius:7px; background:var(--surface-soft); border:1px solid var(--border-yellow); color:var(--amber-text);">
+          WAN mode: Auto-downloads from cloud if not cached yet.
         </div>
 
         <div id="peerWanFields">
-          <label class="field">
-            <span>Quick URL (optional)</span>
-            <input type="text" id="peerConnectUrl" placeholder="wss://host.ts.net:443 or tcp://100.x.y.z:5000" />
-          </label>
           <label class="field">
             <span>Host Address</span>
             <input type="text" id="peerHostAddr" placeholder="e.g. host.ts.net or 192.168.1.10" />
@@ -474,10 +446,6 @@
               </select>
             </label>
           </div>
-          <label class="field">
-            <span>SOCKS5 Proxy (optional)</span>
-            <input type="text" id="peerSocks5" placeholder="127.0.0.1:1055" />
-          </label>
         </div>
 
         <div id="peerLanFields" class="hidden">
@@ -487,6 +455,48 @@
           </label>
         </div>
       </div>
+
+      <details class="advanced-panel">
+        <summary>Advanced Settings</summary>
+        <div class="advanced-body">
+          <label class="field">
+            <span>Compute Device</span>
+            <select id="peerDevice">
+              <option value="auto">auto (CUDA / Vulkan / CPU)</option>
+              <option value="vulkan">vulkan (AMD/GPU)</option>
+              <option value="cuda">cuda (NVIDIA GPU)</option>
+              <option value="cpu">cpu</option>
+            </select>
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Fixed Start (opt)</span>
+              <input type="number" id="peerLayerStart" placeholder="auto" />
+            </label>
+            <label class="field">
+              <span>Fixed End (opt)</span>
+              <input type="number" id="peerLayerEnd" placeholder="auto" />
+            </label>
+          </div>
+          <label class="field">
+            <span>Quick Connect URL (opt)</span>
+            <input type="text" id="peerConnectUrl" placeholder="wss://host.ts.net:443 or tcp://100.x.y.z:5000" />
+          </label>
+          <label class="field">
+            <span>SOCKS5 Proxy (opt)</span>
+            <input type="text" id="peerSocks5" placeholder="127.0.0.1:1055" />
+          </label>
+          <div class="adv-divider">Config File</div>
+          <label class="field">
+            <div class="input-row">
+              <input type="text" id="peerCfgPath" value="config/peer.yaml" />
+              <button class="btn-xs" id="peerBrowseYamlBtn">...</button>
+              <button class="btn-xs" id="peerLoadYamlBtn">Load</button>
+              <button class="btn-xs btn-accent" id="peerSaveYamlBtn">Save</button>
+            </div>
+          </label>
+        </div>
+      </details>
     </aside>
 
     <section class="workspace">
@@ -535,6 +545,30 @@
     </section>
   </main>
 
+  <!-- Entertaining Model Loading Animation Overlay -->
+  <div class="model-loader-backdrop hidden" id="modelLoadingOverlay">
+    <div class="model-loader-card">
+      <div class="loader-visual" aria-hidden="true">
+        <div class="loader-ring"></div>
+        <div class="loader-stack">
+          <span class="loader-layer l1"></span>
+          <span class="loader-layer l2"></span>
+          <span class="loader-layer l3"></span>
+        </div>
+      </div>
+      <div class="loader-title" id="modelLoadTitle">Preparing your model...</div>
+      <div class="loader-caption" id="modelLoadCaption">Waking up the neural layers...</div>
+      <div class="loader-bar-track">
+        <div class="loader-bar-fill" id="modelLoadFill"></div>
+      </div>
+      <div class="loader-meta">
+        <span id="modelLoadMeta">Starting up...</span>
+        <span id="modelLoadPct">0%</span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="modelLoadCancelBtn" style="margin-top:8px;">Cancel</button>
+    </div>
+  </div>
+
   <!-- Add Peer Modal -->
   <div class="modal-backdrop hidden" id="addPeerModal">
     <div class="modal">
@@ -557,10 +591,11 @@
             <input type="text" id="newPeerAddr" value="192.168.1.21" />
           </label>
           <label class="field">
-            <span>Peer Port</span>
-            <input type="number" id="newPeerPort" value="5001" />
+            <span>Peer Machine Port</span>
+            <input type="number" id="newPeerPort" value="5001" title="Port on the Peer laptop (default 5001), NOT the Host Port 5000." />
           </label>
         </div>
+        <div class="muted" style="font-size:11.5px; margin-top:-4px;">Match the <strong>Listen Port</strong> shown on the Peer PC (usually <code>5001</code>), not the Host Port (<code>5000</code>).</div>
       </div>
       <div class="modal-actions">
         <button class="btn btn-ghost" id="cancelAddPeerBtn">Cancel</button>

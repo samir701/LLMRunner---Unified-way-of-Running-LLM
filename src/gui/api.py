@@ -35,6 +35,12 @@ from src.gui.setup_wizard import (
 )
 from src.host.coordinator import Coordinator
 from src.host.session import ChatSession
+from src.model.cloud_repo import (
+    CloudRepoError,
+    CloudRepositoryManager,
+    DownloadCancelledError,
+    is_cloud_url,
+)
 from src.model.loader import get_device_name, get_free_memory_bytes, resolve_device
 from src.peer.server import run_peer_server
 
@@ -165,11 +171,9 @@ def build_host_config_from_dict(data: dict[str, Any]) -> HostConfig:
 def build_peer_config_from_dict(data: dict[str, Any]) -> PeerConfig:
     """Validate and build a PeerConfig from UI form data."""
     name = str(data.get("name", "")).strip()
-    model = str(data.get("model", "")).strip()
+    model = str(data.get("model", "")).strip() or "auto"
     if not name:
         raise ValueError("Peer name cannot be empty.")
-    if not model:
-        raise ValueError("Model folder cannot be empty.")
 
     ls = str(data.get("layer_start", "")).strip()
     le = str(data.get("layer_end", "")).strip()
@@ -235,6 +239,9 @@ class DesktopAPI:
 
         self._peer_running = False
         self._peer_stop = threading.Event()
+
+        self._cloud_repo = CloudRepositoryManager()
+        self._cloud_cancel_events: dict[str, threading.Event] = {}
 
     def attach_window(self, window: Any) -> None:
         self._window = window
@@ -688,6 +695,10 @@ class DesktopAPI:
         if self._host_running:
             return {"ok": False, "error": "Host is already running."}
         cfg = build_host_config_from_dict(data)
+        if is_cloud_url(cfg.model):
+            raise ValueError(
+                "Cannot load a cloud URL directly. Download the model from the Cloud Library first."
+            )
         if not Path(cfg.model).exists():
             raise FileNotFoundError(
                 f"Model folder '{cfg.model}' not found. Click '+ Download HF' or '...' to choose a downloaded model."
@@ -878,10 +889,16 @@ class DesktopAPI:
         if self._peer_running:
             return {"ok": False, "error": "Peer is already running."}
         cfg = build_peer_config_from_dict(data)
-        if not Path(cfg.model).exists():
-            raise FileNotFoundError(
-                f"Model folder '{cfg.model}' not found. Click '+ Download HF' or '...' to choose a downloaded model."
+        if is_cloud_url(cfg.model):
+            raise ValueError(
+                "Cannot load a cloud URL directly. Download the model from the Cloud Library first."
             )
+        # Hybrid Option B: LAN peers receive their assigned shard from the Host;
+        # WAN peers auto-download from the cloud repository if missing locally.
+        if cfg.model.lower() != "auto" and not Path(cfg.model).exists():
+            is_wan = bool(cfg.host_address and cfg.host_port)
+            mode_note = "cloud auto-download" if is_wan else "Host LAN shard transfer"
+            self.emit_log(f"Model '{cfg.model}' not cached locally; will use {mode_note} on connect.")
 
         self._peer_running = True
         self._peer_stop.clear()
@@ -907,10 +924,123 @@ class DesktopAPI:
         self._peer_running = False
         return {"ok": True}
 
+    # ------------------------------------------------------------------
+    # Cloud Model Repository (Backblaze B2)
+    # ------------------------------------------------------------------
+
+    def _cloud_snapshot(self) -> dict[str, Any]:
+        coord = self._coordinator
+        return self._cloud_repo.get_snapshot(
+            host_running=self._host_running,
+            host_port=int(coord.config.listen_port) if coord is not None else 5000,
+            host_model=str(coord.config.model) if coord is not None else "",
+        )
+
+    def get_cloud_state(self) -> dict[str, Any]:
+        return {"ok": True, "cloud": self._cloud_snapshot()}
+
+    def set_cloud_manifest_url(self, url: str) -> dict[str, Any]:
+        try:
+            clean = self._cloud_repo.set_manifest_url(url)
+            self._cloud_repo.fetch_manifest()
+            snap = self._cloud_snapshot()
+            self._emit("cloud_state", snap)
+            self.emit_log(f"Loaded cloud manifest from {clean}")
+            return {"ok": True, "cloud": snap}
+        except CloudRepoError as exc:
+            snap = self._cloud_snapshot()
+            self._emit("cloud_state", snap)
+            return {"ok": False, "error": str(exc), "cloud": snap}
+
+    def refresh_cloud_manifest(self) -> dict[str, Any]:
+        try:
+            self._cloud_repo.fetch_manifest()
+            snap = self._cloud_snapshot()
+            self._emit("cloud_state", snap)
+            return {"ok": True, "cloud": snap}
+        except CloudRepoError as exc:
+            snap = self._cloud_snapshot()
+            self._emit("cloud_state", snap)
+            return {"ok": False, "error": str(exc), "cloud": snap}
+
+    def download_cloud_model(self, model_id: str) -> dict[str, Any]:
+        clean_id = (model_id or "").strip()
+        if clean_id in self._cloud_cancel_events:
+            return {"ok": False, "error": "Download already in progress for this model."}
+        try:
+            model = self._cloud_repo.get_model(clean_id)
+        except CloudRepoError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        cancel_event = threading.Event()
+        self._cloud_cancel_events[clean_id] = cancel_event
+        self.emit_log(f"Starting cloud download: {model.name} ({model.filename})")
+
+        def worker() -> None:
+            try:
+                path = self._cloud_repo.download_model(
+                    clean_id,
+                    on_progress=lambda p: self._emit("cloud_progress", p),
+                    cancel_event=cancel_event,
+                )
+                self.emit_log(f"Cloud model verified and cached at {path.as_posix()}")
+            except DownloadCancelledError:
+                self.emit_log(f"Cloud download cancelled: {model.name}")
+            except Exception as exc:
+                self.emit_log(f"Cloud download failed ({model.name}): {exc}")
+            finally:
+                self._cloud_cancel_events.pop(clean_id, None)
+                self._emit("cloud_state", self._cloud_snapshot())
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
+
+    def cancel_cloud_download(self, model_id: str) -> dict[str, Any]:
+        ev = self._cloud_cancel_events.get((model_id or "").strip())
+        if ev is not None:
+            ev.set()
+            return {"ok": True}
+        return {"ok": False, "error": "No active download for this model."}
+
+    def load_cloud_model(self, model_id: str, target_role: str = "host") -> dict[str, Any]:
+        role = "peer" if str(target_role).lower() == "peer" else "host"
+        try:
+            local_path = self._cloud_repo.resolve_model_for_loading(model_id)
+        except CloudRepoError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._cloud_repo.mark_loaded(model_id, role=role)
+        snap = self._cloud_snapshot()
+        self._emit("cloud_state", snap)
+        self.emit_log(f"Selected cached cloud model for {role}: {local_path.as_posix()}")
+        return {"ok": True, "path": local_path.as_posix(), "role": role, "cloud": snap}
+
+    def unload_cloud_model(self, model_id: str, target_role: str | None = None) -> dict[str, Any]:
+        roles = [target_role] if target_role else self._cloud_repo.get_loaded_roles(model_id)
+        if "host" in roles and self._host_running:
+            self.stop_host()
+        if "peer" in roles and self._peer_running:
+            self.stop_peer()
+        self._cloud_repo.mark_unloaded(model_id, role=target_role)
+        snap = self._cloud_snapshot()
+        self._emit("cloud_state", snap)
+        return {"ok": True, "cloud": snap}
+
+    def delete_cloud_model(self, model_id: str) -> dict[str, Any]:
+        try:
+            self._cloud_repo.delete_local_copy(model_id)
+            snap = self._cloud_snapshot()
+            self._emit("cloud_state", snap)
+            self.emit_log(f"Deleted local cached copy for cloud model '{model_id}'")
+            return {"ok": True, "cloud": snap}
+        except CloudRepoError as exc:
+            return {"ok": False, "error": str(exc)}
+
     def shutdown(self, silent: bool = True) -> None:
         if silent:
             # Detach window/callbacks first so closing never deadlocks on evaluate_js.
             self._window = None
             self._on_event = None
+        for ev in list(self._cloud_cancel_events.values()):
+            ev.set()
         self.stop_host(silent=silent)
         self.stop_peer()

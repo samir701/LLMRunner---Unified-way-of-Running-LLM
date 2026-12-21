@@ -682,40 +682,44 @@ class VulkanLoadedShard:
         self.close()
 
 
-def load_vulkan_shard(
-    model_dir: str | Path,
+def load_vulkan_shard_file(
+    gguf_shard_path: str | Path,
     layer_range: LayerRange,
     is_first: bool,
     is_last: bool,
     device: Any,
+    *,
+    model_dir: str | Path | None = None,
+    use_cpu: bool = False,
 ) -> VulkanLoadedShard:
-    """Build/open the GGUF shard for `layer_range` and load it onto a Vulkan GPU."""
+    """Open an already-sliced GGUF shard on Vulkan GPU (or CPU when `use_cpu=True`)."""
+    shard_path = Path(gguf_shard_path)
     llama_cpp, ggml_lib, ggml_base = _ensure_llama_and_ggml()
-    vk_info = get_vulkan_device(getattr(device, "index", None))
-    gguf_shard_path = ensure_vulkan_shard_gguf(
-        model_dir=model_dir,
-        layer_range=layer_range,
-        is_first=is_first,
-        is_last=is_last,
-    )
-    meta = read_gguf_metadata(gguf_shard_path)
-
-    ggml_dev = ggml_lib.ggml_backend_dev_get(vk_info.ggml_dev_index)
-    if not ggml_dev:
-        raise RuntimeError(f"Failed to acquire ggml handle for {vk_info.name} ({vk_info.description}).")
-    dev_arr = (ctypes.c_void_p * 2)(ggml_dev, None)
+    meta = read_gguf_metadata(shard_path)
 
     mparams = llama_cpp.llama_model_default_params()
-    mparams.n_gpu_layers = -1
-    mparams.main_gpu = 0
-    mparams.split_mode = llama_cpp.LLAMA_SPLIT_MODE_NONE
-    dev_ptr_type = llama_cpp.llama_model_params._fields_[0][1]
-    mparams.devices = ctypes.cast(dev_arr, dev_ptr_type)
+    keepalive_refs: list[Any] = []
+    if use_cpu:
+        mparams.n_gpu_layers = 0
+        mparams.main_gpu = 0
+        mparams.split_mode = llama_cpp.LLAMA_SPLIT_MODE_NONE
+    else:
+        vk_info = get_vulkan_device(getattr(device, "index", None))
+        ggml_dev = ggml_lib.ggml_backend_dev_get(vk_info.ggml_dev_index)
+        if not ggml_dev:
+            raise RuntimeError(f"Failed to acquire ggml handle for {vk_info.name} ({vk_info.description}).")
+        dev_arr = (ctypes.c_void_p * 2)(ggml_dev, None)
+        mparams.n_gpu_layers = -1
+        mparams.main_gpu = 0
+        mparams.split_mode = llama_cpp.LLAMA_SPLIT_MODE_NONE
+        dev_ptr_type = llama_cpp.llama_model_params._fields_[0][1]
+        mparams.devices = ctypes.cast(dev_arr, dev_ptr_type)
+        keepalive_refs.append(dev_arr)
 
-    model_ptr = llama_cpp.llama_model_load_from_file(str(gguf_shard_path).encode("utf-8"), mparams)
+    model_ptr = llama_cpp.llama_model_load_from_file(str(shard_path).encode("utf-8"), mparams)
     if not model_ptr:
         raise RuntimeError(
-            f"llama.cpp failed to load Vulkan shard GGUF: {gguf_shard_path}"
+            f"llama.cpp failed to load shard GGUF: {shard_path}"
         )
 
     env_ctx = int(os.environ.get("LLMRUN_VULKAN_N_CTX", str(_DEFAULT_N_CTX)))
@@ -727,7 +731,6 @@ def load_vulkan_shard(
         "act": None,
         "abort": False,
     }
-    keepalive_refs: list[Any] = [dev_arr]
 
     cparams = llama_cpp.llama_context_default_params()
     cparams.n_ctx = n_ctx
@@ -759,12 +762,12 @@ def load_vulkan_shard(
     if not ctx_ptr:
         llama_cpp.llama_model_free(model_ptr)
         raise RuntimeError(
-            f"llama.cpp failed to create Vulkan context (n_ctx={n_ctx}) for {gguf_shard_path}"
+            f"llama.cpp failed to create context (n_ctx={n_ctx}) for {shard_path}"
         )
 
     return VulkanLoadedShard(
-        model_dir=Path(model_dir),
-        gguf_shard_path=gguf_shard_path,
+        model_dir=Path(model_dir) if model_dir is not None else shard_path,
+        gguf_shard_path=shard_path,
         layer_range=layer_range,
         is_first=is_first,
         is_last=is_last,
@@ -781,6 +784,31 @@ def load_vulkan_shard(
         _ggml_base=ggml_base,
         _keepalive_refs=keepalive_refs,
         _capture_state=capture_state,
+    )
+
+
+def load_vulkan_shard(
+    model_dir: str | Path,
+    layer_range: LayerRange,
+    is_first: bool,
+    is_last: bool,
+    device: Any,
+) -> VulkanLoadedShard:
+    """Build/open the GGUF shard for `layer_range` and load it onto a Vulkan GPU."""
+    gguf_shard_path = ensure_vulkan_shard_gguf(
+        model_dir=model_dir,
+        layer_range=layer_range,
+        is_first=is_first,
+        is_last=is_last,
+    )
+    return load_vulkan_shard_file(
+        gguf_shard_path=gguf_shard_path,
+        layer_range=layer_range,
+        is_first=is_first,
+        is_last=is_last,
+        device=device,
+        model_dir=model_dir,
+        use_cpu=False,
     )
 
 

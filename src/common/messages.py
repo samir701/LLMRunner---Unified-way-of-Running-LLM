@@ -22,6 +22,9 @@ class MessageType(str, Enum):
     HELLO = "HELLO"
     INFO = "INFO"
     ASSIGN = "ASSIGN"
+    SHARD_REQUEST = "SHARD_REQUEST"
+    SHARD_META = "SHARD_META"
+    SHARD_CHUNK = "SHARD_CHUNK"
     READY = "READY"
     ACTIVATE = "ACTIVATE"
     LOGITS = "LOGITS"
@@ -136,18 +139,80 @@ def assign_msg(
     next_address: str | None = None,
     next_port: int | None = None,
     relay_via_host: bool = False,
+    model_filename: str = "",
+) -> Message:
+    header: dict[str, Any] = {
+        "model_name": model_name,
+        "layer_start": layer_start,
+        "layer_end": layer_end,
+        "is_last": is_last,
+        "next_address": next_address,
+        "next_port": next_port,
+        "relay_via_host": relay_via_host,
+    }
+    if model_filename:
+        header["model_filename"] = model_filename
+    return Message(MessageType.ASSIGN, header)
+
+
+def shard_request_msg(
+    peer_name: str,
+    layer_start: int,
+    layer_end: int,
+    is_last: bool,
+    preferred_format: str = "gguf",
 ) -> Message:
     return Message(
-        MessageType.ASSIGN,
+        MessageType.SHARD_REQUEST,
         {
-            "model_name": model_name,
+            "peer_name": peer_name,
             "layer_start": layer_start,
             "layer_end": layer_end,
             "is_last": is_last,
-            "next_address": next_address,
-            "next_port": next_port,
-            "relay_via_host": relay_via_host,
+            "preferred_format": preferred_format,
         },
+    )
+
+
+def shard_meta_msg(
+    filename: str,
+    fmt: str,
+    size_bytes: int,
+    sha256: str,
+    layer_start: int,
+    layer_end: int,
+    is_last: bool,
+    total_layers: int,
+) -> Message:
+    return Message(
+        MessageType.SHARD_META,
+        {
+            "filename": filename,
+            "format": fmt,
+            "size_bytes": int(size_bytes),
+            "sha256": sha256,
+            "layer_start": int(layer_start),
+            "layer_end": int(layer_end),
+            "is_last": bool(is_last),
+            "total_layers": int(total_layers),
+        },
+    )
+
+
+def shard_chunk_msg(
+    seq: int,
+    offset: int,
+    payload: bytes | bytearray,
+    eof: bool = False,
+) -> Message:
+    return Message(
+        MessageType.SHARD_CHUNK,
+        {
+            "seq": int(seq),
+            "offset": int(offset),
+            "eof": bool(eof),
+        },
+        payload=payload,
     )
 
 
